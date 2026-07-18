@@ -1,111 +1,93 @@
 [
   {
+    "severity": "medium",
+    "location": "src/feature/dirparse/ns_parse.c",
+    "title": "Routerstatus OR/dir port parsing silently ignores errors, accepting malformed consensus entries",
+    "description": "In routerstatus_parse_entry_from_string(), the ipv4_orport and ipv4_dirport fields are parsed using tor_parse_long() with NULL passed for the 'ok' output parameter (lines 393-396). When parsing fails (e.g., non-numeric port value, out-of-range value), the port is silently set to 0 without any error being flagged. By contrast, router_parse_entry_from_string() in routerparse.c (lines 536-547) properly checks the 'ok' flag and rejects descriptors with invalid ports. This inconsistency means a malicious directory authority could inject routerstatus entries with crafted port strings that evaluate to 0 (or are silently truncated) without triggering parsing errors, potentially causing clients to use incorrect port values for relay connections.",
+    "impact": "A malicious or compromised directory authority could craft consensus entries with malformed port values. These would be silently accepted as port 0, potentially causing clients to misroute connections or silently downgrade connection attempts. While the threshold of compromising a directory authority is high, this represents a defense-in-depth failure.",
+    "attack_path": "1. Attacker compromises or operates a directory authority. 2. Attacker injects a routerstatus entry with a malformed OR port string (e.g., containing leading whitespace, empty, or overflowing value). 3. tor_parse_long() returns 0 without flagging an error because ok=NULL. 4. The routerstatus is accepted into the consensus with ipv4_orport=0 or ipv4_dirport=0. 5. Clients using this consensus may fail to connect to the relay or behave unexpectedly.",
+    "evidence": [
+      "src/feature/dirparse/ns_parse.c:393-396",
+      "src/feature/dirparse/routerparse.c:536-547"
+    ],
+    "remediation": "Pass a non-NULL 'ok' pointer to tor_parse_long() for both ipv4_orport and ipv4_dirport parsing in routerstatus_parse_entry_from_string(), and goto err when parsing fails, matching the pattern used in router_parse_entry_from_string()."
+  },
+  {
+    "severity": "medium",
+    "location": "src/feature/dirparse/routerparse.c",
+    "title": "Extra-info RSA signature verification deferred when signing key unavailable, allowing cache poisoning window",
+    "description": "In extrainfo_parse_entry_from_string() (lines 1191-1203), when the router's identity key is not found in the routermap (key==NULL), the RSA signature on the extra-info document is NOT verified. Instead, the raw signature bytes are stored in extrainfo->pending_sig for later verification. The extra-info document is then accepted and potentially cached. While ed25519 signatures are checked (lines 1100-1172, mandatory since line 1033 rejects documents without 'identity-ed25519'), a timing window exists where the extra-info is parsed and its data structures populated before full RSA signature verification occurs. This could allow an attacker to inject extra-info documents that pass ed25519 checks but have forged RSA signatures, exploiting the deferred verification window.",
+    "impact": "An attacker who can create a valid ed25519-signed extra-info document (e.g., controlling a relay) but with a mismatched RSA identity could have the document temporarily cached before the RSA verification rejects it, potentially allowing brief cache confusion or resource exhaustion via repeated injection of documents that will fail deferred verification.",
+    "attack_path": "1. Attacker crafts an extra-info document with valid ed25519 signatures but an RSA identity that doesn't match any known router. 2. The document passes ed25519 verification at parse time. 3. Since the router isn't in the routermap, RSA verification is deferred (pending_sig is stored). 4. The extra-info is returned as a valid parsed object with unverified RSA signature. 5. Later verification may fail, but the document was temporarily accepted.",
+    "evidence": [
+      "src/feature/dirparse/routerparse.c:1178-1203",
+      "src/feature/dirparse/routerparse.c:1033-1036",
+      "src/feature/dirparse/routerparse.c:1100-1172"
+    ],
+    "remediation": "Consider rejecting extra-info documents outright when the signing key is not available in the routermap, rather than deferring signature verification. Alternatively, ensure that no cached data from unverified extra-info documents is used before the deferred RSA verification completes."
+  },
+  {
+    "severity": "medium",
+    "location": "src/feature/dirparse/ns_parse.c",
+    "title": "Invalid legacy directory key digest accepted without error in vote parsing",
+    "description": "In networkstatus_parse_vote_from_string() at lines 1444-1459, when a K_LEGACY_DIR_KEY token is encountered in a non-consensus vote, the code attempts to decode the hex digest. If decoding fails (bad is set to 1), the code only emits a log_warn but does NOT goto err. This means a vote with a completely invalid legacy key digest is accepted and processed, potentially allowing an attacker to inject votes referencing arbitrary (nonexistent or wrong) legacy keys.",
+    "impact": "A malicious directory authority could submit a vote referencing an invalid legacy key digest. While legacy keys are used for migration purposes and this specific attack surface is limited to authorities, accepting invalid data weakens the validation guarantees of the vote parsing pipeline.",
+    "attack_path": "1. Malicious directory authority creates a vote document with a 'legacy-dir-key' line containing an invalid hex digest (wrong length, invalid hex chars, etc.). 2. The parsing code logs a warning but accepts the vote. 3. The vote is processed with the invalid legacy_id_digest in voter_0->legacy_id_digest. 4. This could cause issues in consensus computation if the legacy_id_digest is used in further processing.",
+    "evidence": [
+      "src/feature/dirparse/ns_parse.c:1444-1459"
+    ],
+    "remediation": "Add 'goto err' after the log_warn for invalid legacy key digests, or at minimum set legacy_id_digest to all zeros and skip setting it to prevent use of partially-decoded data."
+  },
+  {
+    "severity": "medium",
+    "location": "src/feature/dirparse/routerparse.c",
+    "title": "Object size cast from size_t to int in TAP cross-certificate verification could theoretically overflow",
+    "description": "At line 689 in router_parse_entry_from_string(), cc_tap_tok->object_size (type size_t) is cast to (int) when passed to check_tap_onion_key_crosscert(). While the object size is practically bounded by MAX_UNPARSED_OBJECT_SIZE (128*1024 = 131072) which fits in an int, the cast itself is architecturally unsafe. If MAX_UNPARSED_OBJECT_SIZE were ever increased above INT_MAX, or if the bounds check in get_next_token() were bypassed, a negative crosscert_len would be passed to crypto_pk_public_checksig(), which could lead to unexpected behavior in the cryptographic verification. The check_tap_onion_key_crosscert function at torcert.c:645-657 uses this value as the length for RSA signature verification.",
+    "impact": "Currently mitigated by MAX_UNPARSED_OBJECT_SIZE being well within INT_MAX. However, this represents a latent type-safety issue. If exploitable, it could cause the RSA signature verification to operate on incorrect buffer sizes, potentially allowing signature bypass.",
+    "attack_path": "1. This is a latent vulnerability. 2. If MAX_UNPARSED_OBJECT_SIZE were increased beyond INT_MAX in a future change. 3. A malicious descriptor could contain an object body larger than INT_MAX bytes. 4. The cast to int at line 689 would wrap to a negative value. 5. crypto_pk_public_checksig() would receive a negative length, potentially skipping verification.",
+    "evidence": [
+      "src/feature/dirparse/routerparse.c:687-695",
+      "src/feature/nodelist/torcert.c:644-657",
+      "src/feature/dirparse/parsecommon.c:394"
+    ],
+    "remediation": "Change the crosscert_len parameter of check_tap_onion_key_crosscert() from int to size_t, or add an explicit bounds check before the cast: 'if (cc_tap_tok->object_size > INT_MAX) goto err;'"
+  },
+  {
+    "severity": "medium",
+    "location": "src/core/crypto/onion_crypto.c",
+    "title": "NTOR handshake accepts oversized onionskin without strict length check",
+    "description": "In onion_skin_server_handshake() at line 418, the NTOR handshake case uses a less-than comparison 'if (onionskin_len < NTOR_ONIONSKIN_LEN)' rather than an exact equality check. This means onionskins larger than NTOR_ONIONSKIN_LEN are silently accepted, with the extra bytes ignored by onion_skin_ntor_server_handshake(). While the ntor handshake implementation internally only reads NTOR_ONIONSKIN_LEN bytes, accepting oversized inputs could be used as a covert channel or fingerprinting mechanism, and represents a deviation from the protocol specification.",
+    "impact": "An attacker could embed additional data in the padding of a CREATE2 cell's ntor onionskin. This extra data would be ignored by the server but could serve as: (1) a side channel for fingerprinting specific relays or client implementations, (2) a covert communication channel between colluding parties, or (3) a means to distinguish protocol implementations for targeted attacks.",
+    "attack_path": "1. Client creates a CREATE2 cell with an ntor onionskin larger than NTOR_ONIONSKIN_LEN. 2. The relay's onion_skin_server_handshake accepts it (passes the < check). 3. onion_skin_ntor_server_handshake processes only the first NTOR_ONIONSKIN_LEN bytes. 4. Extra bytes serve as covert data or fingerprinting signal. 5. Relay behavior (success vs failure) based on onionskin size could distinguish implementations.",
+    "evidence": [
+      "src/core/crypto/onion_crypto.c:417-418",
+      "src/core/crypto/onion_crypto.c:427-434"
+    ],
+    "remediation": "Change the comparison from 'onionskin_len < NTOR_ONIONSKIN_LEN' to 'onionskin_len != NTOR_ONIONSKIN_LEN' for strict protocol conformance, or at minimum add logging when extra bytes are present."
+  },
+  {
     "severity": "high",
-    "location": "src/feature/dircache/dircache.c",
-    "title": "X-Forwarded-For header spoofing allows directory authority source address forgery",
-    "description": "The http_set_address_origin() function at line 1710 unconditionally trusts the 'Forwarded-For' and 'X-Forwarded-For' HTTP headers from any client connection. When a remote attacker sends a directory POST request (e.g., uploading a router descriptor or vote) with a spoofed X-Forwarded-For header, the conn->address field is overwritten with the attacker-supplied IP address. This spoofed address is then passed as the 'source' parameter to dirserv_add_multiple_descriptors() (line 1648), dirvote_add_vote() (line 1671), and dirvote_add_signatures() (line 1687). On directory authorities, this means the attacker's descriptor submissions and votes appear to originate from a different IP address than the actual connection source, which can be used to bypass IP-based rate limiting, attribution, and logging of directory authority operations. The only validation performed is rejecting addresses that parse as internal (tor_addr_is_internal), so any non-internal public IP can be spoofed.",
-    "impact": "An attacker can forge their source address when submitting router descriptors, votes, or consensus signatures to directory authorities. This undermines source attribution for descriptor uploads and can be used to evade IP-based rate limiting or banning. On a directory authority, vote source attribution is used for logging rejected submissions.",
-    "attack_path": "1. Attacker connects to a Tor directory authority's DirPort. 2. Attacker sends a POST request with 'X-Forwarded-For: <target-ip>' header. 3. http_set_address_origin() (dircache.c:1710-1731) overwrites conn->address with the spoofed IP. 4. The spoofed address is used as the 'source' parameter in dirserv_add_multiple_descriptors() (line 1648), dirvote_add_vote() (line 1671), and dirvote_add_signatures() (line 1687). 5. Logs and rate-limiting now attribute the submission to the wrong source.",
+    "location": "src/feature/dirparse/routerparse.c",
+    "title": "Router descriptor bandwidth error message references wrong argument index, potentially misleading security monitoring",
+    "description": "At line 568 in router_parse_entry_from_string(), the error log for an invalid bandwidthcapacity value references tok->args[1] (the bandwidthburst argument) instead of tok->args[2] (the actual bandwidthcapacity argument that failed validation). While this is a logging bug rather than a direct code execution vulnerability, it could mislead security monitoring and incident response when malformed descriptors are submitted. An attacker submitting descriptors with carefully crafted bandwidth values could exploit this to create confusion in log analysis, making it harder to identify which field is malicious.",
+    "impact": "Misleading error messages in security-critical parsing code could hinder incident response and forensic analysis. A directory authority operator investigating malformed descriptors would see the wrong argument value in error logs, potentially causing misdiagnosis of attacks against the network.",
+    "attack_path": "1. Attacker submits a router descriptor with a valid bandwidthburst (args[1]) but invalid bandwidthcapacity (args[2]). 2. The error log at line 568 reports 'Invalid bandwidthcapacity %s' but shows the value of args[1] instead of args[2]. 3. Security monitoring sees the wrong value, making it harder to identify the actual malformed data.",
     "evidence": [
-      "src/feature/dircache/dircache.c:1710-1731",
-      "src/feature/dircache/dircache.c:1648",
-      "src/feature/dircache/dircache.c:1671",
-      "src/feature/dircache/dircache.c:1687",
-      "src/feature/dircache/dircache.c:1762"
+      "src/feature/dirparse/routerparse.c:565-569",
+      "src/feature/dirparse/routerparse.c:559-564"
     ],
-    "remediation": "Do not trust X-Forwarded-For or Forwarded-For headers from untrusted connections. Either remove http_set_address_origin() entirely, or only apply it when the connection comes from a known trusted proxy IP address (e.g., configured via a TrustedProxy torrc option). The comment in connection_st.h (line 146-147) already acknowledges this is a misuse."
-  },
-  {
-    "severity": "high",
-    "location": "src/app/config/config.c",
-    "title": "DisableOOSCheck defaults to enabled (true), leaving socket exhaustion DoS protection disabled",
-    "description": "The configuration option DisableOOSCheck is defined at line 405 with a default value of '1' (true): V(DisableOOSCheck, BOOL, \"1\"). This means the Out-of-Sockets (OOS) handler in connection_check_oos() (connection.c:5531) will early-return without doing anything when the system is under socket exhaustion, since it checks 'if (get_options()->DisableOOSCheck) { return; }' at line 5537. The OOS handler is specifically designed as a defense mechanism against file descriptor exhaustion attacks - when too many connections are open, it should kill low-priority connections to stay functional. With this default, the OOS handler is a dead code path for all default Tor installations, leaving relays and authorities vulnerable to connection flooding that can exhaust file descriptors and prevent new legitimate connections.",
-    "impact": "A remote attacker can exhaust all available file descriptors on a Tor relay or directory authority by opening many connections simultaneously. Without the OOS handler active, Tor has no mechanism to close excess connections when approaching the file descriptor limit, leading to complete denial of service for the node.",
-    "attack_path": "1. Attacker identifies a Tor relay or directory authority running with default configuration. 2. Attacker opens hundreds/thousands of TCP connections to the target's ORPort and/or DirPort. 3. Each connection consumes a file descriptor. 4. When file descriptors are exhausted, Tor cannot accept new connections (EMFILE/ENFILE). 5. The OOS handler that would normally kill low-priority connections to recover is disabled (DisableOOSCheck=1 by default). 6. The node becomes unable to serve any traffic until existing connections time out.",
-    "evidence": [
-      "src/app/config/config.c:405",
-      "src/core/mainloop/connection.c:5531-5539"
-    ],
-    "remediation": "Change the default value of DisableOOSCheck to '0' (false) so the OOS handler is active by default. The line at config.c:405 should be: V(DisableOOSCheck, BOOL, \"0\"). Alternatively, remove the option entirely and always enable OOS checking."
-  },
-  {
-    "severity": "high",
-    "location": "src/feature/dircache/dircache.c",
-    "title": "POST handler ignores body_len, relying on NUL termination for potentially binary body data",
-    "description": "The directory_handle_command_post() function at line 1578-1585 receives a body and body_len parameter, but explicitly casts away body_len with '(void) body_len' at line 1585. The body is then passed as a C string to functions like dirserv_add_multiple_descriptors(body, body_len, ...) at line 1647 and dirvote_add_vote(body, ...) at line 1671. While dirserv_add_multiple_descriptors() does receive body_len and uses it via desclen (process_descs.c:651), other callees like dirvote_add_vote() receive only the body pointer and rely on NUL-terminated string operations. The fetch_from_buf_http() function in proto_http.c does NUL-terminate the body at line 126, but if the body itself contains embedded NUL bytes, strlen(body) will be less than body_len, potentially causing truncation of the parsed data or misinterpretation of descriptor boundaries. This is particularly relevant for directory document uploads which could contain binary data in PEM objects.",
-    "impact": "A crafted POST request with embedded NUL bytes in the body could cause partial parsing of descriptor data, potentially leading to acceptance of malformed descriptors on directory authorities, or causing different interpretations of the same document depending on whether body_len or strlen is used.",
-    "attack_path": "1. Attacker sends a POST request to a directory authority with Content-Length set correctly. 2. The body contains a valid descriptor prefix followed by a NUL byte, then additional data. 3. fetch_from_buf_http correctly reads body_len bytes and NUL-terminates. 4. directory_handle_command_post ignores body_len. 5. Functions that use strlen(body) see truncated data, while functions using body_len see the full data. 6. This inconsistency can lead to parsing discrepancies.",
-    "evidence": [
-      "src/feature/dircache/dircache.c:1578-1585",
-      "src/feature/dircache/dircache.c:1647",
-      "src/feature/dircache/dircache.c:1671",
-      "src/core/proto/proto_http.c:121-127"
-    ],
-    "remediation": "Remove the '(void) body_len' suppression and consistently use body_len rather than relying on NUL-termination. Validate that the body does not contain embedded NUL bytes for text-based protocols, or ensure all downstream functions receive and use the explicit length parameter."
+    "remediation": "Change line 568 from 'escaped(tok->args[1])' to 'escaped(tok->args[2])' to reference the correct argument."
   },
   {
     "severity": "medium",
-    "location": "src/app/config/config.c",
-    "title": "Control port without authentication produces only a warning, not an error",
-    "description": "When ControlPort is set but no authentication mechanism (HashedControlPassword, HashedControlSessionPassword, or CookieAuthentication) is configured, the validation code at line 3890-3900 only emits a log_warn() message rather than rejecting the configuration. This means Tor will start and run with a completely unauthenticated control port, allowing any local process to issue SETCONF, SIGNAL, and other control commands. The control port enables full reconfiguration of Tor, including changing exit policies, changing the data directory, and issuing SIGNAL NEWNYM. For relays, this is particularly dangerous as it allows an attacker with local access to silently reconfigure the relay.",
-    "impact": "Any process on the same machine can connect to the control port and fully reconfigure or control the Tor instance, including: changing exit policies, issuing signals, reading configuration secrets, and modifying the relay's behavior. This is an authentication bypass by default configuration.",
-    "attack_path": "1. Tor operator configures 'ControlPort 9051' in torrc without any authentication. 2. Tor starts successfully with only a warning logged. 3. A malicious local process connects to port 9051. 4. Without any authentication, the process can issue SETCONF, SIGNAL, GETINFO, and other control commands. 5. Attacker can reconfigure Tor arbitrarily.",
+    "location": "src/core/or/relay.c",
+    "title": "Static buffer in relay_command_to_string creates potential data race in multi-threaded context",
+    "description": "The relay_command_to_string() function at line 526 uses a static char buf[64] to format unrecognized relay command strings. In the default case (lines 561-564), it writes to this static buffer using tor_snprintf and returns a pointer to it. If this function is called from multiple threads (e.g., via cpuworker threads for logging), concurrent calls with different unrecognized command values could create a data race, leading to corrupted log messages or, in adversarial scenarios, buffer state that could be exploited if the returned string is used in further processing beyond logging.",
+    "impact": "In multi-threaded execution, concurrent calls to relay_command_to_string with unknown command values could result in data races on the static buffer. While primarily a logging integrity issue, if the returned string pointer is used in any security-sensitive context (e.g., string comparisons for policy decisions), corrupted content could lead to incorrect behavior.",
+    "attack_path": "1. Attacker sends relay cells with various unrecognized command values. 2. Multiple threads process these cells and call relay_command_to_string concurrently. 3. The static buffer is overwritten by concurrent calls, resulting in garbled or incorrect strings. 4. If these strings are used beyond logging (e.g., in comparisons), the corrupted content could lead to incorrect security decisions.",
     "evidence": [
-      "src/app/config/config.c:3890-3900"
+      "src/core/or/relay.c:526-565"
     ],
-    "remediation": "Change the log_warn() to a REJECT() macro call, making an unauthenticated control port a fatal configuration error rather than merely a warning. At minimum, require explicit acknowledgment (e.g., a separate option like 'ControlPortNoAuth 1') to run without authentication."
-  },
-  {
-    "severity": "medium",
-    "location": "src/app/config/config.c",
-    "title": "HashedControlPassword via command line secretly maps to session password, bypassing SAVECONF persistence",
-    "description": "The abbreviation table at line 236 maps the command-line use of 'HashedControlPassword' to '__HashedControlSessionPassword' with the commandline_only flag. This means that when a user sets HashedControlPassword on the command line, it is silently stored as a session password (line 729-731, VAR_NODUMP) that will not be saved by SAVECONF. This creates a subtle security issue: an operator who believes they have set a persistent control password via the command line is actually setting a transient session password. If Tor restarts or the config is saved, the password protection disappears. The '__HashedControlSessionPassword' is marked VAR_NODUMP, meaning SAVECONF will not persist it. After a restart, the control port could become unauthenticated if no other auth was configured in the torrc file.",
-    "impact": "Operators who set HashedControlPassword on the command line may have a false sense of security. After a Tor restart triggered by SAVECONF+SIGHUP cycle, the control port authentication could silently disappear, leaving the control port unauthenticated.",
-    "attack_path": "1. Operator starts Tor with '-HashedControlPassword <hash>' on command line. 2. Hash is silently stored as __HashedControlSessionPassword (session-only). 3. A control port client issues SAVECONF to persist the running config. 4. Saved torrc does not contain the hashed password (VAR_NODUMP). 5. On next restart, Tor loads the saved config without any control port authentication. 6. If no other auth was configured in the original torrc, the control port is now unauthenticated.",
-    "evidence": [
-      "src/app/config/config.c:236",
-      "src/app/config/config.c:729-731"
-    ],
-    "remediation": "Document this behavior prominently and consider warning the user when HashedControlPassword is set only via the command line and no persistent authentication is configured in the torrc file. Alternatively, have SAVECONF save the hashed password to the file when it was set on the command line."
-  },
-  {
-    "severity": "medium",
-    "location": "src/feature/dircache/dircache.c",
-    "title": "Unsanitized conn->base_.address reflected in HTTP response header enables header injection",
-    "description": "In write_http_response_header_impl() at line 150, the conn->base_.address string is directly interpolated into an HTTP response header via buf_add_printf(buf, X_ADDRESS_HEADER \"%s\\r\\n\", conn->base_.address). After http_set_address_origin() at line 1762 processes the incoming request, conn->base_.address is set to the value from the Forwarded-For header (via conn->address = tor_strdup(fwd) at dircache.c:1728). If the Forwarded-For header contains newline characters (\\r\\n), these would be included in the response header, enabling HTTP response header injection. While tor_addr_parse() at line 1720 would reject most malformed addresses, a carefully crafted string that passes the parse but contains additional characters after the valid address portion could potentially inject headers.",
-    "impact": "An attacker could potentially inject arbitrary HTTP headers into directory server responses, which could be used for cache poisoning or to mislead downstream HTTP proxies that may be caching directory data.",
-    "attack_path": "1. Attacker sends a request with 'Forwarded-For: <valid-ip>' header. 2. http_set_address_origin() validates via tor_addr_parse() and sets conn->address. 3. write_http_response_header_impl() reflects conn->base_.address into response headers at line 150. 4. If the address string passes tor_addr_parse but contains unexpected characters, they appear in the response. 5. Note: tor_addr_parse is strict, so exploitation requires finding a bypass in the parser.",
-    "evidence": [
-      "src/feature/dircache/dircache.c:150",
-      "src/feature/dircache/dircache.c:1715-1728",
-      "src/feature/dircache/dircache.c:1762"
-    ],
-    "remediation": "Sanitize conn->base_.address before including it in HTTP response headers, ensuring no control characters (\\r, \\n) can be injected. Better yet, do not reflect the Forwarded-For header value in responses at all, or only trust it from configured proxy addresses."
-  },
-  {
-    "severity": "medium",
-    "location": "src/feature/dirparse/unparseable.c",
-    "title": "Integer underflow in dump_desc_fifo_add_and_clean when max_len < len_descs_dumped",
-    "description": "In dump_desc_fifo_add_and_clean() at line 156, the while loop condition is 'len > max_len - len_descs_dumped'. Both max_len and len_descs_dumped are uint64_t. If len_descs_dumped ever exceeds max_len (which can happen if MaxUnparseableDescSizeToLog is reduced while Tor is running via SETCONF), the subtraction 'max_len - len_descs_dumped' underflows to a very large uint64_t value. Since len (a size_t, typically up to 2^64-1 on 64-bit) will almost certainly be less than this underflowed value, the while loop would not execute at all, preventing cleanup. However, this is partially mitigated by the fact that the dump_desc() function at line 506 currently returns immediately ('if (1) return;') due to being disabled. If re-enabled (as the comments suggest may happen), this becomes exploitable.",
-    "impact": "If re-enabled, an attacker could cause unbounded disk space consumption by repeatedly sending malformed descriptors that trigger dump_desc(), because the FIFO cleanup loop would fail to reclaim space due to the underflow. This would be a disk exhaustion denial-of-service on directory caches.",
-    "attack_path": "1. Operator reduces MaxUnparseableDescSizeToLog via SETCONF while dump files already exceed the new limit. 2. len_descs_dumped > max_len, causing underflow in the subtraction. 3. New unparseable descriptors are dumped without cleanup. 4. Disk usage grows unboundedly. Note: Currently requires dump_desc() to be re-enabled (it's disabled at line 506).",
-    "evidence": [
-      "src/feature/dirparse/unparseable.c:156",
-      "src/feature/dirparse/unparseable.c:506-508"
-    ],
-    "remediation": "Add a guard before the subtraction: 'if (len_descs_dumped >= max_len || len > max_len - len_descs_dumped)'. If dump_desc is permanently disabled, remove the dead code entirely as the comments suggest (tor#40286)."
-  },
-  {
-    "severity": "medium",
-    "location": "src/app/config/config.c",
-    "title": "atoi() used for port parsing without overflow detection on 16-bit/exotic platforms",
-    "description": "The validate_ports_csv() function at line 2986 uses atoi() to parse port numbers from user-supplied configuration strings. While the result is immediately range-checked against 1-65535, atoi() itself has undefined behavior on integer overflow and provides no error detection mechanism. On platforms where int is 16 bits, parsing '65536' or larger values could silently overflow. Additionally, atoi() will silently accept strings like '80abc' by returning 80, with no indication that trailing garbage was present. The same pattern appears at line 3495 for FirewallPorts parsing, where additionally values where p < 0 are simply skipped with 'continue' rather than flagged as errors.",
-    "impact": "On exotic platforms with 16-bit ints, port number parsing could overflow silently, potentially allowing attacker-controlled configuration to set unexpected port values. The more realistic risk is that malformed port strings with trailing characters are silently accepted.",
-    "attack_path": "1. Attacker provides a malformed torrc or SETCONF with port values like 'FirewallPorts 80garbage,443'. 2. atoi() at line 3495 returns 80 for '80garbage', silently ignoring the trailing text. 3. The port value 80 passes the range check and is accepted. 4. On 16-bit int platforms (unlikely but possible for embedded systems), '65536' would overflow.",
-    "evidence": [
-      "src/app/config/config.c:2986",
-      "src/app/config/config.c:3495-3496"
-    ],
-    "remediation": "Replace atoi() calls with tor_parse_long() or tor_parse_uint64() which provide proper error detection (ok flag and end-of-string pointer). This is consistent with the rest of the codebase which already uses these safer alternatives for parsing."
+    "remediation": "Use a thread-local buffer instead of a static buffer, or return a dynamically allocated string that the caller must free. Alternatively, since all known commands return string literals (which are thread-safe), ensure the default case also returns a safe static string rather than formatting into a shared buffer."
   }
 ]
