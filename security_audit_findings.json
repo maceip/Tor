@@ -1,0 +1,91 @@
+[
+  {
+    "severity": "high",
+    "location": "src/feature/hs/hs_ob.c",
+    "title": "OnionBalance config with no MasterOnionAddress causes NULL pointer assertion crash (DoS)",
+    "description": "In ob_option_parse(), if the ob_config file exists but contains no MasterOnionAddress directive, the for-loop (line 148) never executes, leaving config->ob_master_pubkeys as NULL. Execution then falls through to line 171 which calls smartlist_len(config->ob_master_pubkeys) on the NULL pointer. smartlist_len() contains raw_assert(sl) (in smartlist_core.h:62) which aborts the process. This allows a local attacker who can write to the hidden service directory, or who misconfigures their service, to cause the Tor process to crash on startup or SIGHUP reload. The crash occurs during configuration parsing, before the service is fully running.",
+    "impact": "Denial of service against an onion service operator. A Tor process configured with HiddenServiceOnionBalanceInstance=1 will abort during startup/reload if the ob_config file contains no valid MasterOnionAddress lines. This crashes the entire Tor process, taking down all services and circuits on that instance.",
+    "attack_path": "1. Attacker gains write access to the hidden service directory (e.g., via shared hosting, symlink, or compromised backup). 2. Attacker creates or modifies the ob_config file to remove all MasterOnionAddress lines (but the file still exists and is parseable). 3. The service operator has HiddenServiceOnionBalanceInstance=1 in torrc. 4. On next Tor start or SIGHUP, hs_config_service_all() -> config_service_v3() -> hs_ob_parse_config_file() -> ob_option_parse() is called. 5. ob_option_parse() does not iterate the for-loop (no MasterOnionAddress lines), config->ob_master_pubkeys stays NULL. 6. smartlist_len(NULL) triggers raw_assert() abort, crashing Tor.",
+    "evidence": [
+      "src/feature/hs/hs_ob.c:148 - for loop does not execute when opts->MasterOnionAddress is NULL",
+      "src/feature/hs/hs_ob.c:171 - smartlist_len(config->ob_master_pubkeys) called on NULL",
+      "src/lib/smartlist_core/smartlist_core.h:62 - raw_assert(sl) in smartlist_len()",
+      "src/feature/hs/hs_config.c:401-405 - caller path from config_service_v3()"
+    ],
+    "remediation": "Add a NULL check for config->ob_master_pubkeys before calling smartlist_len() at line 171 of hs_ob.c. For example: if (config->ob_master_pubkeys && smartlist_len(config->ob_master_pubkeys) == 0). Alternatively, initialize config->ob_master_pubkeys unconditionally at the top of ob_option_parse()."
+  },
+  {
+    "severity": "high",
+    "location": "src/feature/relay/ext_orport.c",
+    "title": "ExtORPort USERADDR with internal IP bypasses bandwidth rate limiting",
+    "description": "In connection_ext_or_handle_cmd_useraddr() (ext_orport.c:446-502), a pluggable transport sends a USERADDR command to set the client's supposed IP address. The handler validates that the address is parseable via tor_addr_parse() but does NOT check whether the address is internal/private. After setting the address, it unconditionally sets conn->always_rate_limit_as_remote = 0 (line 499). In connection_is_rate_limited() (connection.c:3402-3414), a connection is exempted from rate limiting if always_rate_limit_as_remote is 0 AND the address is internal (tor_addr_is_internal). Therefore, a compromised or malicious pluggable transport can send USERADDR 127.0.0.1:1234 to make the connection appear local, bypassing all bandwidth rate limiting on the bridge.",
+    "impact": "A malicious or compromised pluggable transport process can exempt its connections from bandwidth rate limiting on a bridge relay. This allows unbounded bandwidth consumption that bypasses the operator's configured BandwidthRate/BandwidthBurst limits, potentially overwhelming the bridge's network capacity and degrading service for all other users of the bridge.",
+    "attack_path": "1. Attacker runs or compromises a pluggable transport binary used by a Tor bridge. 2. The PT connects to the bridge's ExtORPort and completes safe-cookie authentication. 3. PT sends an ExtORPort USERADDR command with payload '127.0.0.1:1234' (or any RFC 1918 private address). 4. connection_ext_or_handle_cmd_useraddr() accepts the address (passes tor_addr_parse), sets conn->addr to 127.0.0.1, and sets always_rate_limit_as_remote = 0. 5. connection_is_rate_limited() sees always_rate_limit_as_remote=0 and tor_addr_is_internal()=true, returns 0 (not rate limited). 6. The connection is now exempt from all bandwidth rate limits, allowing unlimited data transfer through the bridge.",
+    "evidence": [
+      "src/feature/relay/ext_orport.c:472 - tor_addr_parse() accepts any valid IP including internal",
+      "src/feature/relay/ext_orport.c:490 - tor_addr_copy(&conn->addr, &addr) sets internal address",
+      "src/feature/relay/ext_orport.c:499 - always_rate_limit_as_remote = 0 unconditionally",
+      "src/core/mainloop/connection.c:3407-3412 - rate limiting bypassed when address is internal and flag is 0"
+    ],
+    "remediation": "Add a check in connection_ext_or_handle_cmd_useraddr() to reject or flag internal/private addresses. Either: (a) reject USERADDR commands with internal IPs (return -1), or (b) keep always_rate_limit_as_remote = 1 if the provided address is internal. For example, add: if (tor_addr_is_internal(&addr, 0)) { conn->always_rate_limit_as_remote = 1; } after setting the address."
+  },
+  {
+    "severity": "high",
+    "location": "src/feature/hs/hs_metrics.c",
+    "title": "MetricsPort exposes full .onion addresses of hosted hidden services",
+    "description": "The HS metrics subsystem labels every metric entry with the full .onion address of each hosted hidden service (hs_metrics.c:87, 110). This data is served over the MetricsPort HTTP endpoint (metrics.c:100-153). The MetricsPort is access-controlled by MetricsPortPolicy, but the default policy if MetricsPortPolicy is not set is 'reject *:*' (policies.c:1261). However, if an operator configures MetricsPortPolicy to allow any network access (e.g., 'accept *' for Prometheus scraping), the full .onion addresses of all services hosted on that Tor instance are exposed in plaintext in the Prometheus metrics output. The .onion address is the most sensitive identifier of a hidden service, equivalent to its public key identity.",
+    "impact": "An attacker who can reach the MetricsPort (e.g., on a misconfigured host, shared network, or via an SSRF vulnerability) learns the .onion addresses of all hidden services running on that Tor instance. This directly deanonymizes the hidden services, linking them to a specific server IP. For services that depend on location-hiding, this completely breaks their anonymity. Even with a restrictive MetricsPortPolicy, any process on localhost (including a compromised application sharing the server) can access the metrics.",
+    "attack_path": "1. Target runs one or more hidden services on a Tor instance with MetricsPort enabled. 2. Operator configures MetricsPortPolicy to allow Prometheus scraping from monitoring infrastructure (e.g., 'accept 10.0.0.0/8'). 3. Attacker gains access to any host in the allowed network range (or exploits an SSRF on the same server). 4. Attacker sends GET /metrics to the MetricsPort. 5. Response contains lines like: tor_hs_intro_num_total{onion=\"exampleonion...d.onion\"} 42. 6. Attacker now knows the .onion address and can correlate it with the server's IP, fully deanonymizing the hidden service.",
+    "evidence": [
+      "src/feature/hs/hs_metrics.c:87 - metrics_format_label(\"onion\", service->onion_address) adds .onion to metrics",
+      "src/feature/hs/hs_metrics.c:110 - Same label added for error-reason metrics",
+      "src/feature/metrics/metrics.c:143 - metrics_get_output() serves all subsystem metrics",
+      "src/feature/hs/hs_service.h:318 - onion_address field is the full base32 .onion address"
+    ],
+    "remediation": "Replace the full .onion address in metric labels with an opaque, non-reversible identifier (e.g., a truncated hash of the .onion address, or a sequential index). This preserves the ability to distinguish metrics between services without revealing the actual .onion addresses. Alternatively, add a configuration option to opt-in to .onion address exposure in metrics."
+  },
+  {
+    "severity": "medium",
+    "location": "src/feature/dircache/dircache.c",
+    "title": "X-Forwarded-For header spoofs source address in directory authority descriptor annotations",
+    "description": "The http_set_address_origin() function (dircache.c:1711-1731) trusts the Forwarded-For / X-Forwarded-For HTTP header to rewrite conn->address (the string representation of the peer address) for any DirPort connection. While it rejects internal/private IPs, it accepts any valid external IP. This spoofed address is then passed as the 'source' parameter to dirserv_add_multiple_descriptors() (dircache.c:1648), where it is recorded in the @source annotation of stored router descriptors. This allows an attacker to attribute descriptor uploads to arbitrary external IP addresses, corrupting the directory authority's audit trail.",
+    "impact": "An attacker uploading malicious or spam router descriptors to a directory authority can falsify the @source annotation to frame an innocent IP address, making it appear that the descriptors originated from a different party. This corrupts forensic evidence and audit logs. While this does not directly affect Tor's routing security (descriptors are still cryptographically verified), it undermines the ability of directory authority operators to investigate abuse or trace the source of problematic descriptor uploads.",
+    "attack_path": "1. Attacker connects directly to a directory authority's DirPort. 2. Attacker sends a POST /tor/ request with a router descriptor in the body. 3. Attacker includes the header 'X-Forwarded-For: <victim-IP>' where victim-IP is a valid external IP. 4. http_set_address_origin() rewrites conn->address to the victim's IP. 5. dirserv_add_multiple_descriptors() records '@source <victim-IP>' in the descriptor's stored annotations. 6. The directory authority's records now attribute the upload to the victim's IP address.",
+    "evidence": [
+      "src/feature/dircache/dircache.c:1715-1728 - X-Forwarded-For header overwrites conn->address",
+      "src/feature/dircache/dircache.c:1762 - http_set_address_origin called before command dispatch",
+      "src/feature/dircache/dircache.c:1647-1648 - spoofed conn->base_.address passed to dirserv_add_multiple_descriptors",
+      "src/feature/dirauth/process_descs.c:677-678 - @source annotation recorded with spoofed address"
+    ],
+    "remediation": "Do not trust X-Forwarded-For headers for DirPort connections unless the relay is explicitly configured behind a reverse proxy. Add a configuration option (e.g., TrustedDirPortProxies) listing IP addresses of trusted reverse proxies, and only accept X-Forwarded-For headers from those addresses. Alternatively, remove http_set_address_origin() entirely for POST requests to directory authorities."
+  },
+  {
+    "severity": "medium",
+    "location": "src/feature/dircache/dircache.c",
+    "title": "Unbounded X-Or-Diff-From-Consensus header parsing enables memory amplification",
+    "description": "The parse_or_diff_from_header() function (dircache.c:575-596) splits the X-Or-Diff-From-Consensus header value by spaces with no limit on the number of items (smartlist_split_string with max=-1). While the overall header size is bounded by MAX_HEADERS_SIZE (50,000 bytes), each hex digest in the header is decoded and stored as a 32-byte binary digest in a newly allocated smartlist. An attacker can send a single consensus GET request with a carefully crafted X-Or-Diff-From-Consensus header containing thousands of (potentially duplicate) hex digests. For each digest, the function allocates 32 bytes via tor_memdup plus smartlist bookkeeping. Additionally, find_best_diff() iterates over all provided digests, performing a cache lookup for each one, creating an O(n * m) operation where n is the number of digests and m is the number of compression methods.",
+    "impact": "A malicious client can cause a directory cache to perform excessive memory allocations and CPU-intensive cache lookups by sending requests with large X-Or-Diff-From-Consensus headers. With ~50KB of header data, an attacker can inject ~750 hex digests, each causing a 32-byte allocation plus multiple cache lookups. While not catastrophic on its own, this amplifies resource consumption per request and can be used as part of a broader resource exhaustion attack against directory caches, especially when multiplied across many concurrent connections.",
+    "attack_path": "1. Attacker sends GET /tor/status-vote/current/consensus to a directory cache relay. 2. Request includes X-Or-Diff-From-Consensus header with ~750 space-separated hex-encoded SHA3-256 digests (each 64 hex chars, totaling ~49,500 bytes within the 50KB header limit). 3. parse_or_diff_from_header() parses all digests, allocating ~24KB of digest memory. 4. find_best_diff() iterates over all 750 digests, performing up to 750 * 5 = 3,750 cache lookups (5 compression methods). 5. Repeated requests amplify the CPU and memory cost on the directory cache.",
+    "evidence": [
+      "src/feature/dircache/dircache.c:583-584 - smartlist_split_string with max=-1 (unlimited splits)",
+      "src/feature/dircache/dircache.c:589 - tor_memdup for each parsed digest",
+      "src/feature/dircache/dircache.c:619-633 - find_best_diff iterates all digests * all compression methods",
+      "src/core/or/or.h:122 - MAX_HEADERS_SIZE is 50000 bytes"
+    ],
+    "remediation": "Limit the number of digests accepted in the X-Or-Diff-From-Consensus header. Add a reasonable maximum (e.g., 8-16 digests, matching realistic consensus diff scenarios) and stop parsing after that limit. Change the smartlist_split_string call to use a positive max parameter instead of -1."
+  },
+  {
+    "severity": "medium",
+    "location": "src/feature/relay/ext_orport.c",
+    "title": "ExtORPort allows multiple USERADDR commands enabling address reassignment after initial checks",
+    "description": "The connection_ext_or_process_inbuf() function (ext_orport.c:543-622) processes ExtORPort commands in a loop until it receives EXT_OR_CMD_TB_DONE. There is no check preventing multiple USERADDR commands from being sent before DONE. Each USERADDR command overwrites the previous address stored on the connection. This means a pluggable transport can send multiple USERADDR commands, with the last one taking effect. While each individual USERADDR is validated for format, the ability to reassign the address multiple times creates a TOCTOU-like window: if any intermediate processing or logging uses the address between USERADDR commands, it sees a stale value. More importantly, combined with the internal-IP rate-limit bypass, this allows a PT to set a legitimate external address first (passing any hypothetical checks) then immediately set an internal address to bypass rate limiting.",
+    "impact": "A malicious pluggable transport can manipulate the connection's perceived client address by sending multiple USERADDR commands before DONE. This enables the PT to present different addresses at different stages of connection processing, potentially bypassing future address-based security checks that are added between USERADDR processing and the DONE command.",
+    "attack_path": "1. Malicious PT connects to ExtORPort and authenticates. 2. PT sends USERADDR 198.51.100.1:443 (sets conn->addr to external address). 3. PT sends USERADDR 127.0.0.1:443 (overwrites conn->addr to internal address). 4. PT sends DONE. 5. Connection proceeds with 127.0.0.1 as the client address, bypassing rate limits. 6. If any logging or processing between step 2 and 3 captured the address, it has a stale value.",
+    "evidence": [
+      "src/feature/relay/ext_orport.c:567-614 - while(1) loop processes unlimited commands before DONE",
+      "src/feature/relay/ext_orport.c:600-603 - USERADDR handler called without deduplication check",
+      "src/feature/relay/ext_orport.c:490 - tor_addr_copy overwrites previous address"
+    ],
+    "remediation": "Track whether a USERADDR command has already been processed on the connection and reject subsequent USERADDR commands. Add a flag (e.g., got_useraddr) to the connection state and return an error if USERADDR is received more than once."
+  }
+]
