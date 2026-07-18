@@ -1,93 +1,60 @@
 [
   {
     "severity": "medium",
-    "location": "src/feature/dirparse/ns_parse.c",
-    "title": "Routerstatus OR/dir port parsing silently ignores errors, accepting malformed consensus entries",
-    "description": "In routerstatus_parse_entry_from_string(), the ipv4_orport and ipv4_dirport fields are parsed using tor_parse_long() with NULL passed for the 'ok' output parameter (lines 393-396). When parsing fails (e.g., non-numeric port value, out-of-range value), the port is silently set to 0 without any error being flagged. By contrast, router_parse_entry_from_string() in routerparse.c (lines 536-547) properly checks the 'ok' flag and rejects descriptors with invalid ports. This inconsistency means a malicious directory authority could inject routerstatus entries with crafted port strings that evaluate to 0 (or are silently truncated) without triggering parsing errors, potentially causing clients to use incorrect port values for relay connections.",
-    "impact": "A malicious or compromised directory authority could craft consensus entries with malformed port values. These would be silently accepted as port 0, potentially causing clients to misroute connections or silently downgrade connection attempts. While the threshold of compromising a directory authority is high, this represents a defense-in-depth failure.",
-    "attack_path": "1. Attacker compromises or operates a directory authority. 2. Attacker injects a routerstatus entry with a malformed OR port string (e.g., containing leading whitespace, empty, or overflowing value). 3. tor_parse_long() returns 0 without flagging an error because ok=NULL. 4. The routerstatus is accepted into the consensus with ipv4_orport=0 or ipv4_dirport=0. 5. Clients using this consensus may fail to connect to the relay or behave unexpectedly.",
+    "location": "src/core/or/policies.c",
+    "title": "CGNAT address range (100.64.0.0/10) missing from exit policy private_nets list allows exit traffic to ISP infrastructure",
+    "description": "The private_nets[] array at policies.c:88-93 defines which address ranges are considered 'private' for the purpose of the 'reject private:*' exit policy directive. This list is missing the 100.64.0.0/10 CGNAT range (RFC 6598), even though tor_addr_is_internal() in address.c:306 correctly identifies these addresses as internal. When an exit relay configures 'reject private:*' (which is the default), the policy expands to reject only the addresses listed in private_nets[]. Since 100.64.0.0/10 is absent from this list, exit relays will accept and establish connections to CGNAT addresses. These addresses are used by ISPs for Carrier-Grade NAT infrastructure and can provide access to ISP-internal services, subscriber management systems, and other infrastructure that should not be accessible from the public internet. The discrepancy between tor_addr_is_internal() and private_nets[] means the exit policy enforcement and the internal address identification disagree on what constitutes a private address.",
+    "impact": "An attacker can route traffic through Tor exit nodes to reach ISP infrastructure on the 100.64.0.0/10 CGNAT range. This could enable: (1) probing and fingerprinting ISP internal infrastructure, (2) accessing ISP management interfaces or subscriber-facing services that are only intended to be reachable from within the ISP's network, (3) using Tor's anonymity to attack ISP infrastructure while the exit relay operator bears the accountability. This affects ALL exit relays that use the default 'reject private:*' policy.",
+    "attack_path": "1. Attacker connects to the Tor network as a client. 2. Attacker builds a circuit to an exit relay that uses 'reject private:*' (the default). 3. Attacker sends a BEGIN cell requesting connection to a CGNAT address (e.g., 100.64.1.1:80). 4. The exit relay checks my_exit_policy_rejects() -> router_compare_to_my_exit_policy() -> compare_tor_addr_to_addr_policy() against its exit policy. 5. Since private_nets[] does not include 100.64.0.0/10, the 'reject private:*' rules do not match this address. 6. The connection is established to the CGNAT address through the exit relay. 7. The attacker can now interact with ISP infrastructure that is reachable via the CGNAT range from the exit relay's vantage point.",
     "evidence": [
-      "src/feature/dirparse/ns_parse.c:393-396",
-      "src/feature/dirparse/routerparse.c:536-547"
+      "src/core/or/policies.c:88-93 (private_nets[] missing 100.64.0.0/10)",
+      "src/lib/net/address.c:300-306 (tor_addr_is_internal_ includes 100.64/10 on line 306)",
+      "src/core/or/policies.c:110-144 (policy_expand_private expands private_nets)",
+      "src/core/or/connection_edge.c:4536-4551 (exit policy check in connection_exit_connect uses only exit policy, no tor_addr_is_internal check)",
+      "src/feature/relay/router.c:1708-1727 (router_compare_to_my_exit_policy checks against exit_policy only)"
     ],
-    "remediation": "Pass a non-NULL 'ok' pointer to tor_parse_long() for both ipv4_orport and ipv4_dirport parsing in routerstatus_parse_entry_from_string(), and goto err when parsing fails, matching the pattern used in router_parse_entry_from_string()."
+    "remediation": "Add '100.64.0.0/10' to the private_nets[] array in src/core/or/policies.c. This requires a coordinated change across all directory authorities since the comment at line 82-86 explicitly warns: 'It is important that all authorities agree on that list when creating summaries, so don't just change this without a proper migration plan and a proposal and stuff.' A Tor proposal should be filed to add this range. Additionally, consider adding 198.18.0.0/15 (benchmarking, RFC 2544) which is also missing."
   },
   {
     "severity": "medium",
-    "location": "src/feature/dirparse/routerparse.c",
-    "title": "Extra-info RSA signature verification deferred when signing key unavailable, allowing cache poisoning window",
-    "description": "In extrainfo_parse_entry_from_string() (lines 1191-1203), when the router's identity key is not found in the routermap (key==NULL), the RSA signature on the extra-info document is NOT verified. Instead, the raw signature bytes are stored in extrainfo->pending_sig for later verification. The extra-info document is then accepted and potentially cached. While ed25519 signatures are checked (lines 1100-1172, mandatory since line 1033 rejects documents without 'identity-ed25519'), a timing window exists where the extra-info is parsed and its data structures populated before full RSA signature verification occurs. This could allow an attacker to inject extra-info documents that pass ed25519 checks but have forged RSA signatures, exploiting the deferred verification window.",
-    "impact": "An attacker who can create a valid ed25519-signed extra-info document (e.g., controlling a relay) but with a mismatched RSA identity could have the document temporarily cached before the RSA verification rejects it, potentially allowing brief cache confusion or resource exhaustion via repeated injection of documents that will fail deferred verification.",
-    "attack_path": "1. Attacker crafts an extra-info document with valid ed25519 signatures but an RSA identity that doesn't match any known router. 2. The document passes ed25519 verification at parse time. 3. Since the router isn't in the routermap, RSA verification is deferred (pending_sig is stored). 4. The extra-info is returned as a valid parsed object with unverified RSA signature. 5. Later verification may fail, but the document was temporarily accepted.",
+    "location": "src/feature/dirauth/dirvote.c",
+    "title": "Consensus network parameter injection possible with only 3 compromised directory authorities regardless of total authority count",
+    "description": "The dirvote_compute_params() function at dirvote.c:987-988 uses a disjunctive condition to determine whether a consensus parameter should be included: 'if (i > total_authorities/2 || i >= MIN_VOTES_FOR_PARAM)'. MIN_VOTES_FOR_PARAM is defined as 3 (line 919). The '||' operator means that EITHER condition is sufficient. This means that even with 9 (or more) directory authorities, only 3 need to vote for a parameter value to include it in the consensus. While this is a deliberate design choice (Proposal 178, to allow new parameters to be introduced without requiring all authorities to upgrade simultaneously), the security implication is that 3 compromised authorities can inject arbitrary consensus parameters. These parameters directly control security-critical behaviors including bandwidth weight scaling (bwweightscale), maximum unmeasured bandwidth (maxunmeasuredbw), and the shared random value agreement threshold (AuthDirNumSRVAgreements).",
+    "impact": "With 3 compromised directory authorities, an attacker can: (1) Set 'maxunmeasuredbw' to a very high value, allowing malicious relays with inflated but unmeasured bandwidth to attract disproportionate traffic. (2) Manipulate 'bwweightscale' to skew path selection weights, potentially directing more traffic through attacker-controlled relays. (3) Lower 'AuthDirNumSRVAgreements' to weaken the supermajority requirement for fresh shared random values, making it easier to influence onion service directory placement. The median of the 3 attacker-chosen values becomes the consensus parameter value.",
+    "attack_path": "1. Attacker compromises 3 directory authorities (or their signing keys). 2. Each compromised authority includes the malicious parameter in their vote's 'params' line (e.g., 'params maxunmeasuredbw=2147483647'). 3. During consensus computation, dirvote_compute_params() collects all parameter votes. 4. For the target parameter, i=3 values are found. 5. The condition 'i >= MIN_VOTES_FOR_PARAM' (3 >= 3) is true, so the parameter is included. 6. The median of the 3 values (all attacker-controlled) is used as the consensus parameter. 7. All Tor clients and relays apply this parameter, altering network behavior.",
     "evidence": [
-      "src/feature/dirparse/routerparse.c:1178-1203",
-      "src/feature/dirparse/routerparse.c:1033-1036",
-      "src/feature/dirparse/routerparse.c:1100-1172"
+      "src/feature/dirauth/dirvote.c:919 (#define MIN_VOTES_FOR_PARAM 3)",
+      "src/feature/dirauth/dirvote.c:987-988 (disjunctive threshold condition)",
+      "src/feature/dirauth/dirvote.c:1786-1789 (maxunmeasuredbw usage with min check of 1)",
+      "src/feature/dirauth/dirvote.c:2372-2373 (bwweightscale usage with min check of 1)",
+      "src/feature/dirauth/dirvote.c:1725-1728 (AuthDirNumSRVAgreements usage)"
     ],
-    "remediation": "Consider rejecting extra-info documents outright when the signing key is not available in the routermap, rather than deferring signature verification. Alternatively, ensure that no cached data from unverified extra-info documents is used before the deferred RSA verification completes."
+    "remediation": "Consider changing the threshold logic to use '&&' instead of '||', requiring BOTH conditions: 'if (i > total_authorities/2 && i >= MIN_VOTES_FOR_PARAM)'. Alternatively, increase MIN_VOTES_FOR_PARAM to a larger value (e.g., majority of authorities). This would be a consensus method change requiring a new Tor proposal and coordinated deployment. Additionally, consider adding explicit range validation for security-critical parameters like maxunmeasuredbw and bwweightscale to prevent extreme values even when the median computation produces them."
   },
   {
     "severity": "medium",
-    "location": "src/feature/dirparse/ns_parse.c",
-    "title": "Invalid legacy directory key digest accepted without error in vote parsing",
-    "description": "In networkstatus_parse_vote_from_string() at lines 1444-1459, when a K_LEGACY_DIR_KEY token is encountered in a non-consensus vote, the code attempts to decode the hex digest. If decoding fails (bad is set to 1), the code only emits a log_warn but does NOT goto err. This means a vote with a completely invalid legacy key digest is accepted and processed, potentially allowing an attacker to inject votes referencing arbitrary (nonexistent or wrong) legacy keys.",
-    "impact": "A malicious directory authority could submit a vote referencing an invalid legacy key digest. While legacy keys are used for migration purposes and this specific attack surface is limited to authorities, accepting invalid data weakens the validation guarantees of the vote parsing pipeline.",
-    "attack_path": "1. Malicious directory authority creates a vote document with a 'legacy-dir-key' line containing an invalid hex digest (wrong length, invalid hex chars, etc.). 2. The parsing code logs a warning but accepts the vote. 3. The vote is processed with the invalid legacy_id_digest in voter_0->legacy_id_digest. 4. This could cause issues in consensus computation if the legacy_id_digest is used in further processing.",
+    "location": "src/feature/dirauth/dirvote.c",
+    "title": "Integer type mismatch in consensus parameter vote buffer allocation could cause heap overflow on non-standard platforms",
+    "description": "In dirvote_compute_params() at line 928, the variable 'vals' is declared as 'int32_t *vals'. At line 944, memory is allocated as 'vals = tor_calloc(n_votes, sizeof(int))'. The sizeof(int) is used instead of sizeof(int32_t) or sizeof(*vals). On platforms where sizeof(int) < sizeof(int32_t) (which would be non-standard but technically C-compliant), this would under-allocate the buffer, leading to a heap buffer overflow when values are written to vals[i] at line 974. While sizeof(int) == sizeof(int32_t) == 4 on all platforms where Tor currently runs (x86, x86_64, ARM), this is a latent bug that violates C type safety. A tor_assert at line 973 provides some protection by checking array bounds, but the root cause is the type mismatch in the allocation.",
+    "impact": "On current platforms (x86, x86_64, ARM), this is not exploitable because sizeof(int) == sizeof(int32_t). However, if Tor were ever compiled for a platform where these differ, a heap buffer overflow would occur during consensus computation, which could lead to arbitrary code execution on directory authorities during the voting process. The practical impact today is limited to a code quality / portability issue.",
+    "attack_path": "1. [Theoretical] Tor is compiled on a platform where sizeof(int) != sizeof(int32_t). 2. A directory authority receives votes containing consensus parameters. 3. dirvote_compute_params() allocates vals with sizeof(int) * n_votes bytes. 4. If sizeof(int) < sizeof(int32_t), the buffer is too small. 5. Writing int32_t values to vals[i] overflows the heap buffer. 6. An attacker controlling vote parameter values could potentially exploit this for code execution.",
     "evidence": [
-      "src/feature/dirparse/ns_parse.c:1444-1459"
+      "src/feature/dirauth/dirvote.c:928 (int32_t *vals declaration)",
+      "src/feature/dirauth/dirvote.c:944 (tor_calloc(n_votes, sizeof(int)) - should be sizeof(int32_t))"
     ],
-    "remediation": "Add 'goto err' after the log_warn for invalid legacy key digests, or at minimum set legacy_id_digest to all zeros and skip setting it to prevent use of partially-decoded data."
+    "remediation": "Change line 944 from 'vals = tor_calloc(n_votes, sizeof(int))' to 'vals = tor_calloc(n_votes, sizeof(int32_t))' or preferably 'vals = tor_calloc(n_votes, sizeof(*vals))' to match the declared type and follow the sizeof(*pointer) idiom."
   },
   {
     "severity": "medium",
-    "location": "src/feature/dirparse/routerparse.c",
-    "title": "Object size cast from size_t to int in TAP cross-certificate verification could theoretically overflow",
-    "description": "At line 689 in router_parse_entry_from_string(), cc_tap_tok->object_size (type size_t) is cast to (int) when passed to check_tap_onion_key_crosscert(). While the object size is practically bounded by MAX_UNPARSED_OBJECT_SIZE (128*1024 = 131072) which fits in an int, the cast itself is architecturally unsafe. If MAX_UNPARSED_OBJECT_SIZE were ever increased above INT_MAX, or if the bounds check in get_next_token() were bypassed, a negative crosscert_len would be passed to crypto_pk_public_checksig(), which could lead to unexpected behavior in the cryptographic verification. The check_tap_onion_key_crosscert function at torcert.c:645-657 uses this value as the length for RSA signature verification.",
-    "impact": "Currently mitigated by MAX_UNPARSED_OBJECT_SIZE being well within INT_MAX. However, this represents a latent type-safety issue. If exploitable, it could cause the RSA signature verification to operate on incorrect buffer sizes, potentially allowing signature bypass.",
-    "attack_path": "1. This is a latent vulnerability. 2. If MAX_UNPARSED_OBJECT_SIZE were increased beyond INT_MAX in a future change. 3. A malicious descriptor could contain an object body larger than INT_MAX bytes. 4. The cast to int at line 689 would wrap to a negative value. 5. crypto_pk_public_checksig() would receive a negative length, potentially skipping verification.",
+    "location": "src/core/or/channeltls.c",
+    "title": "NETINFO cell allows unauthenticated relay self-attestation of canonical address, enabling traffic correlation",
+    "description": "In channel_tls_process_netinfo_cell() at channeltls.c:1876-1901, when processing the other relay's NETINFO cell, any address claimed in the 'my_addrs' list that matches the connection's actual source address causes the connection to be marked as 'canonical' via connection_or_set_canonical(). As the code comment at line 1890-1896 acknowledges: 'A relay can connect from anywhere and be canonical, so long as it tells you from where it came.' This means a malicious relay can connect to another relay from ANY IP address, include that address in its NETINFO cell, and have the connection marked as canonical. Canonical connections are preferred and reused for circuits, meaning a malicious relay can establish preferred connections to honest relays by simply declaring its actual connection address. This self-attestation requires no cryptographic proof of address ownership.",
+    "impact": "A malicious relay can establish canonical connections to honest relays, making its connections preferred over non-canonical ones. This can be leveraged to: (1) increase the likelihood that circuits are routed through attacker-controlled relays, (2) perform traffic correlation attacks by ensuring the attacker's connections are the preferred ones used for multiple circuits, (3) evade connection-level anomaly detection that might notice multiple connections from the same relay. The connection canonicalization is used in channel selection (channel.c) to prefer canonical channels, which affects circuit construction.",
+    "attack_path": "1. Malicious relay M connects to honest relay R from IP address X. 2. M sends a VERSIONS cell, then CERTS, AUTH_CHALLENGE, AUTHENTICATE (if applicable), and NETINFO. 3. In the NETINFO cell, M includes address X in the 'my_addrs' list. 4. R processes the NETINFO cell and at line 1897 finds tor_addr_eq(&addr, &TO_CONN(chan->conn)->addr) is true. 5. R marks M's connection as canonical via connection_or_set_canonical(). 6. When R needs to send cells to M, it prefers this canonical connection. 7. M can establish multiple such connections from different IPs, each marked canonical.",
     "evidence": [
-      "src/feature/dirparse/routerparse.c:687-695",
-      "src/feature/nodelist/torcert.c:644-657",
-      "src/feature/dirparse/parsecommon.c:394"
+      "src/core/or/channeltls.c:1876-1901 (NETINFO my_addrs processing and canonical marking)",
+      "src/core/or/channeltls.c:1890-1896 (comment acknowledging the self-attestation design)"
     ],
-    "remediation": "Change the crosscert_len parameter of check_tap_onion_key_crosscert() from int to size_t, or add an explicit bounds check before the cast: 'if (cc_tap_tok->object_size > INT_MAX) goto err;'"
-  },
-  {
-    "severity": "medium",
-    "location": "src/core/crypto/onion_crypto.c",
-    "title": "NTOR handshake accepts oversized onionskin without strict length check",
-    "description": "In onion_skin_server_handshake() at line 418, the NTOR handshake case uses a less-than comparison 'if (onionskin_len < NTOR_ONIONSKIN_LEN)' rather than an exact equality check. This means onionskins larger than NTOR_ONIONSKIN_LEN are silently accepted, with the extra bytes ignored by onion_skin_ntor_server_handshake(). While the ntor handshake implementation internally only reads NTOR_ONIONSKIN_LEN bytes, accepting oversized inputs could be used as a covert channel or fingerprinting mechanism, and represents a deviation from the protocol specification.",
-    "impact": "An attacker could embed additional data in the padding of a CREATE2 cell's ntor onionskin. This extra data would be ignored by the server but could serve as: (1) a side channel for fingerprinting specific relays or client implementations, (2) a covert communication channel between colluding parties, or (3) a means to distinguish protocol implementations for targeted attacks.",
-    "attack_path": "1. Client creates a CREATE2 cell with an ntor onionskin larger than NTOR_ONIONSKIN_LEN. 2. The relay's onion_skin_server_handshake accepts it (passes the < check). 3. onion_skin_ntor_server_handshake processes only the first NTOR_ONIONSKIN_LEN bytes. 4. Extra bytes serve as covert data or fingerprinting signal. 5. Relay behavior (success vs failure) based on onionskin size could distinguish implementations.",
-    "evidence": [
-      "src/core/crypto/onion_crypto.c:417-418",
-      "src/core/crypto/onion_crypto.c:427-434"
-    ],
-    "remediation": "Change the comparison from 'onionskin_len < NTOR_ONIONSKIN_LEN' to 'onionskin_len != NTOR_ONIONSKIN_LEN' for strict protocol conformance, or at minimum add logging when extra bytes are present."
-  },
-  {
-    "severity": "high",
-    "location": "src/feature/dirparse/routerparse.c",
-    "title": "Router descriptor bandwidth error message references wrong argument index, potentially misleading security monitoring",
-    "description": "At line 568 in router_parse_entry_from_string(), the error log for an invalid bandwidthcapacity value references tok->args[1] (the bandwidthburst argument) instead of tok->args[2] (the actual bandwidthcapacity argument that failed validation). While this is a logging bug rather than a direct code execution vulnerability, it could mislead security monitoring and incident response when malformed descriptors are submitted. An attacker submitting descriptors with carefully crafted bandwidth values could exploit this to create confusion in log analysis, making it harder to identify which field is malicious.",
-    "impact": "Misleading error messages in security-critical parsing code could hinder incident response and forensic analysis. A directory authority operator investigating malformed descriptors would see the wrong argument value in error logs, potentially causing misdiagnosis of attacks against the network.",
-    "attack_path": "1. Attacker submits a router descriptor with a valid bandwidthburst (args[1]) but invalid bandwidthcapacity (args[2]). 2. The error log at line 568 reports 'Invalid bandwidthcapacity %s' but shows the value of args[1] instead of args[2]. 3. Security monitoring sees the wrong value, making it harder to identify the actual malformed data.",
-    "evidence": [
-      "src/feature/dirparse/routerparse.c:565-569",
-      "src/feature/dirparse/routerparse.c:559-564"
-    ],
-    "remediation": "Change line 568 from 'escaped(tok->args[1])' to 'escaped(tok->args[2])' to reference the correct argument."
-  },
-  {
-    "severity": "medium",
-    "location": "src/core/or/relay.c",
-    "title": "Static buffer in relay_command_to_string creates potential data race in multi-threaded context",
-    "description": "The relay_command_to_string() function at line 526 uses a static char buf[64] to format unrecognized relay command strings. In the default case (lines 561-564), it writes to this static buffer using tor_snprintf and returns a pointer to it. If this function is called from multiple threads (e.g., via cpuworker threads for logging), concurrent calls with different unrecognized command values could create a data race, leading to corrupted log messages or, in adversarial scenarios, buffer state that could be exploited if the returned string is used in further processing beyond logging.",
-    "impact": "In multi-threaded execution, concurrent calls to relay_command_to_string with unknown command values could result in data races on the static buffer. While primarily a logging integrity issue, if the returned string pointer is used in any security-sensitive context (e.g., string comparisons for policy decisions), corrupted content could lead to incorrect behavior.",
-    "attack_path": "1. Attacker sends relay cells with various unrecognized command values. 2. Multiple threads process these cells and call relay_command_to_string concurrently. 3. The static buffer is overwritten by concurrent calls, resulting in garbled or incorrect strings. 4. If these strings are used beyond logging (e.g., in comparisons), the corrupted content could lead to incorrect security decisions.",
-    "evidence": [
-      "src/core/or/relay.c:526-565"
-    ],
-    "remediation": "Use a thread-local buffer instead of a static buffer, or return a dynamically allocated string that the caller must free. Alternatively, since all known commands return string literals (which are thread-safe), ensure the default case also returns a safe static string rather than formatting into a shared buffer."
+    "remediation": "This is a known design limitation documented in the code comments. A more robust approach would require cryptographic proof of IP address ownership, or at minimum, cross-referencing the declared addresses against the consensus-listed addresses for the relay. The connection should only be marked canonical if the source address matches an address listed in the relay's published descriptor in the consensus."
   }
 ]
