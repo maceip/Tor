@@ -1,0 +1,202 @@
+[
+  {
+    "severity": "HIGH",
+    "location": "src/core/or/connection_or.c:755-807",
+    "title": "Use-After-NULL in connection_or_about_to_close Causes Silent Guard Failure Reporting Loss",
+    "description": "In connection_or_about_to_close(), the or_conn->chan pointer is set to NULL at line 767 as part of cleanup when a channel is being closed. However, at line 777, the code calls entry_guard_chan_failed(TLS_CHAN_TO_BASE(or_conn->chan)) which dereferences the now-NULL or_conn->chan pointer. The TLS_CHAN_TO_BASE macro calls channel_tls_to_base() which returns NULL if given NULL input, and entry_guard_chan_failed() early-returns on NULL input. This means the guard failure is silently dropped rather than being properly reported.",
+    "impact": "When an OR connection to a guard node fails during TLS handshaking (before the connection reaches OPEN state), the entry guard subsystem is never notified of the failure. This means the guard selection algorithm does not learn that the guard is unreachable, causing the client to repeatedly retry failed guards rather than rotating to working ones. An attacker performing targeted connection interference against a client's guard could exploit this to delay the client's ability to connect to the Tor network, as the guard system fails to mark the interfered guard as down.",
+    "attack_path": [
+      "1. Attacker identifies a Tor client's guard relay (e.g., via traffic analysis).",
+      "2. Attacker interferes with the client's TLS connection to the guard (e.g., RST injection or TCP blocking).",
+      "3. The connection fails with conn->state != OR_CONN_STATE_OPEN, triggering the non-open error path at line 771.",
+      "4. connection_or_about_to_close() is called; at line 760-767, or_conn->chan is NULLed.",
+      "5. At line 777, entry_guard_chan_failed() is called with NULL (via TLS_CHAN_TO_BASE(NULL)), which silently returns without marking the guard as failed.",
+      "6. The client does not rotate away from the failing guard, repeatedly retrying and failing."
+    ],
+    "evidence": [
+      {
+        "file": "src/core/or/connection_or.c",
+        "lines": "766-767",
+        "code": "or_conn->chan->conn = NULL;\nor_conn->chan = NULL;"
+      },
+      {
+        "file": "src/core/or/connection_or.c",
+        "lines": "777",
+        "code": "entry_guard_chan_failed(TLS_CHAN_TO_BASE(or_conn->chan));"
+      },
+      {
+        "file": "src/core/or/channeltls.c",
+        "lines": "413-417",
+        "code": "channel_tls_to_base(channel_tls_t *tlschan)\n{\n  if (!tlschan) return NULL;\n  return &(tlschan->base_);\n}"
+      },
+      {
+        "file": "src/feature/client/entrynodes.c",
+        "lines": "2677-2680",
+        "code": "entry_guard_chan_failed(channel_t *chan)\n{\n  if (!chan)\n    return;"
+      }
+    ],
+    "remediation": "Move the entry_guard_chan_failed() call (line 777) to before the or_conn->chan NULLing block (before line 760), or save a local reference to TLS_CHAN_TO_BASE(or_conn->chan) before NULLing and pass that to entry_guard_chan_failed(). The same pattern should be applied to any other post-NULL usage of or_conn->chan in this function."
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/core/or/channeltls.c:2019-2263, src/feature/nodelist/torcert.c:684-721",
+    "title": "CERTS Cell Processing Accepts RSA-Only Authentication Without Ed25519 When No Ed25519 Certificates Are Provided",
+    "description": "In or_handshake_certs_check_both() (torcert.c:684-721), when a peer sends a CERTS cell without any Ed25519 certificates (certs->ed_id_sign is NULL), the code falls through to the RSA-only verification path at line 715-719. This means a relay that should have Ed25519 credentials (modern relays) can be authenticated using only RSA, bypassing the stronger Ed25519 identity verification. The client-side check in connection_or_client_learned_peer_id() (connection_or.c:1820-1823) only flags an ed25519 mismatch if the client *expected* an ed25519 key AND the peer didn't provide one. If the client connected to a relay whose ed25519 identity was not previously known (ed25519_public_key_is_zero returns true), a downgrade to RSA-only authentication is silently accepted.",
+    "impact": "An attacker who has compromised a relay's RSA identity key but not its Ed25519 key could impersonate that relay to clients that don't have the relay's Ed25519 identity cached. This is particularly relevant for clients connecting to relays for the first time, or after a client restart when Ed25519 identities may not be persisted. The attacker would need to present valid RSA certificates but could omit Ed25519 certificates entirely to avoid the stronger authentication.",
+    "attack_path": [
+      "1. Attacker compromises a relay's 1024-bit RSA identity key (feasible with sufficient resources given RSA-1024 key size).",
+      "2. Target client connects to the relay for the first time, or after a restart where Ed25519 identity is not cached.",
+      "3. Attacker intercepts the TLS connection (MITM) and performs the v3 handshake.",
+      "4. In the CERTS cell, attacker provides valid RSA certificates (ID cert, link cert) but omits all Ed25519 certificates.",
+      "5. or_handshake_certs_check_both() at torcert.c:715 falls through to RSA-only path since ed_id_sign is NULL.",
+      "6. or_handshake_certs_rsa_ok() validates the RSA chain successfully.",
+      "7. In channel_tls_process_certs_cell() at channeltls.c:2207, checked_ed_id is NULL, so authenticated_ed25519 is never set to 1.",
+      "8. connection_or_client_learned_peer_id() at connection_or.c:1820-1823: ed25519_mismatch is false because expected_ed_key is false (zero key in channel).",
+      "9. Connection is authenticated with RSA-only, attacker has full MITM."
+    ],
+    "evidence": [
+      {
+        "file": "src/feature/nodelist/torcert.c",
+        "lines": "698-719",
+        "code": "if (certs->ed_id_sign) {\n    if (or_handshake_certs_ed25519_ok(severity, certs, tls, now)) {\n      ...\n    }\n    /* We do _not_ fall through here. */\n  } else {\n    /* No ed25519 keys given in the CERTS cell */\n    if (or_handshake_certs_rsa_ok(severity, certs, tls, now)) {\n      *rsa_id_out = tor_x509_cert_get_id_digests(certs->id_cert);\n    }\n  }"
+      },
+      {
+        "file": "src/core/or/connection_or.c",
+        "lines": "1820-1823",
+        "code": "const int ed25519_mismatch =\n    expected_ed_key &&\n    (ed_peer_id == NULL ||\n     ! ed25519_pubkey_eq(&chan->ed25519_identity, ed_peer_id));"
+      },
+      {
+        "file": "src/core/or/channeltls.c",
+        "lines": "2207-2211",
+        "code": "if (checked_ed_id) {\n      chan->conn->handshake_state->authenticated_ed25519 = 1;\n      memcpy(&chan->conn->handshake_state->authenticated_ed25519_peer_id,\n             checked_ed_id, sizeof(ed25519_public_key_t));\n    }"
+      }
+    ],
+    "remediation": "When connecting to a relay that is expected to have Ed25519 keys (e.g., any relay in the current consensus, which requires Ed25519), require that Ed25519 certificates be present in the CERTS cell. The code at or_handshake_certs_check_both() should check whether Ed25519 authentication is expected (based on consensus data or cached relay information) and refuse RSA-only authentication when Ed25519 is required. Alternatively, mandate Ed25519 for all link protocol >= 4 connections."
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/lib/tls/tortls_openssl.c:304-315, 607-609",
+    "title": "TLS Certificate Verification Callback Unconditionally Accepts All Certificates",
+    "description": "The always_accept_verify_cb() function at tortls_openssl.c:308-315 unconditionally returns 1 (accept) for any certificate presented during the TLS handshake, regardless of its validity, expiration, or chain of trust. This callback is set as the OpenSSL verification callback at line 608-609 for all client-side TLS connections. While Tor performs its own in-protocol certificate verification via CERTS cells in the v3+ handshake, the TLS layer itself provides no certificate validation. This creates a window between TLS handshake completion and CERTS cell processing where the connection is established with an unverified peer.",
+    "impact": "The unconditional acceptance of TLS certificates means that the TLS handshake provides zero authentication guarantees. Any entity can present any certificate (expired, self-signed, wrong CN, revoked) and the TLS handshake will succeed. While Tor's in-protocol authentication (CERTS cell) is designed to provide the actual authentication, this creates defense-in-depth concerns: (1) During the window between TLS completion and CERTS processing, the connection is unauthenticated. (2) If any code path exists that bypasses or incorrectly handles CERTS cell verification, the TLS layer provides no fallback protection. (3) The v3 handshake's link certificate check (tor_tls_cert_matches_key) validates that the CERTS cell's link cert matches the TLS peer cert, but since the TLS peer cert was never validated against any trust anchor, this only proves consistency, not authenticity.",
+    "attack_path": [
+      "1. Attacker performs MITM on a Tor client's outgoing connection to a relay.",
+      "2. Attacker presents an arbitrary self-signed certificate during TLS handshake.",
+      "3. always_accept_verify_cb() returns 1, TLS handshake completes successfully.",
+      "4. If any bug exists in the CERTS cell processing path that causes it to be skipped or incorrectly validated, the connection proceeds with no authentication.",
+      "5. The lack of TLS-level validation eliminates what should be a defense-in-depth layer."
+    ],
+    "evidence": [
+      {
+        "file": "src/lib/tls/tortls_openssl.c",
+        "lines": "304-315",
+        "code": "/** We need to give OpenSSL a callback to verify certificates. This is\n * it: We always accept peer certs and complete the handshake.  We\n * don't validate them until later.\n */\nint\nalways_accept_verify_cb(int preverify_ok,\n                        X509_STORE_CTX *x509_ctx)\n{\n  (void) preverify_ok;\n  (void) x509_ctx;\n  return 1;\n}"
+      },
+      {
+        "file": "src/lib/tls/tortls_openssl.c",
+        "lines": "607-609",
+        "code": "if (is_client) {\n    SSL_CTX_set_verify(result->ctx, SSL_VERIFY_PEER,\n                       always_accept_verify_cb);"
+      }
+    ],
+    "remediation": "While this is a deliberate design decision (Tor's protocol handles authentication above TLS), consider adding at minimum a check that the peer certificate is syntactically valid and not expired at the TLS layer. This would provide defense-in-depth against MITM attacks that exploit bugs in the in-protocol verification. At minimum, the callback should validate basic X.509 structure and temporal validity."
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/core/or/channeltls.c:1839-1841, 1920-1936",
+    "title": "NETINFO Cell Timestamp Skew Calculation Uses Unbounded Attacker-Controlled Timestamp",
+    "description": "In channel_tls_process_netinfo_cell(), the timestamp field from the NETINFO cell (line 1831) is provided by the remote peer and is used to compute apparent_skew (line 1840: apparent_skew = now - timestamp). This attacker-controlled value is used in two ways: (1) it triggers clock skew warnings via clock_skew_warning() at line 1927-1928 when the absolute skew exceeds NETINFO_NOTICE_SKEW (3600 seconds), and (2) more critically, the my_apparent_addr from the same cell is passed to relay_address_new_suggestion() at line 1935-1936, which can influence a relay's view of its own IP address. While relay_address_new_suggestion() does check that the suggestion comes from a trusted directory authority, the skew warning path has no such restriction and can be triggered by any peer (line 1923-1925: the check only requires started_here OR known relay).",
+    "impact": "A malicious relay can send a NETINFO cell with a crafted timestamp to trigger false clock skew warnings on a connecting client or relay. If the connecting relay trusts the identity (e.g., if it's a known relay in the consensus), the clock_skew_warning will emit CLOCK_SKEW control port events and log warnings. Repeated false skew warnings could confuse operators or automated monitoring systems. The 180-second window check at line 1839 only gates whether apparent_skew is calculated; if the versions cell was sent recently (which it always is during normal handshake), any timestamp from the peer is used in the skew calculation.",
+    "attack_path": [
+      "1. Attacker operates a relay that is listed in the Tor consensus (known relay).",
+      "2. A client or relay connects to the attacker's relay.",
+      "3. Attacker sends a NETINFO cell with timestamp set far in the past or future (e.g., timestamp = 0 or timestamp = now + 86400).",
+      "4. At line 1839-1841, since the VERSIONS cell was sent within the last 180 seconds, apparent_skew = now - attacker_timestamp, yielding a large value.",
+      "5. At line 1922-1928, since the attacker is a known relay (connection_or_digest_is_known_relay returns true), clock_skew_warning() is called.",
+      "6. The warning triggers a CLOCK_SKEW control event and log message, potentially alarming the operator or disrupting automated systems."
+    ],
+    "evidence": [
+      {
+        "file": "src/core/or/channeltls.c",
+        "lines": "1831",
+        "code": "timestamp = netinfo_cell_get_timestamp(netinfo_cell);"
+      },
+      {
+        "file": "src/core/or/channeltls.c",
+        "lines": "1839-1841",
+        "code": "if ((now - chan->conn->handshake_state->sent_versions_at) < 180) {\n    apparent_skew = now - timestamp;\n  }"
+      },
+      {
+        "file": "src/core/or/channeltls.c",
+        "lines": "1922-1928",
+        "code": "#define NETINFO_NOTICE_SKEW 3600\n  if (time_abs(apparent_skew) > NETINFO_NOTICE_SKEW &&\n      (started_here ||\n       connection_or_digest_is_known_relay(chan->conn->identity_digest))) {\n    int trusted = router_digest_is_trusted_dir(chan->conn->identity_digest);\n    clock_skew_warning(TO_CONN(chan->conn), apparent_skew, trusted, LD_GENERAL,\n                       \"NETINFO cell\", \"OR\");\n  }"
+      }
+    ],
+    "remediation": "Restrict clock skew warnings from NETINFO cells to only trusted directory authorities, similar to how relay_address_new_suggestion() only accepts suggestions from trusted sources. Alternatively, add rate-limiting to clock skew warnings to prevent a single malicious relay from flooding the client with false warnings. The timestamp in NETINFO cells should be treated as purely informational and untrusted data from non-authority peers."
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/core/or/channeltls.c:1525-1534, src/core/or/connection_or.c:2237",
+    "title": "VERSIONS Cell Processing Retains Dead Code Path for Link Protocol 2 on Server Side",
+    "description": "In channel_tls_process_versions_cell() at channeltls.c:1525, when the negotiated link_proto is 2, the server-side code sends a NETINFO cell and completes the handshake without any Ed25519 identity verification (since Ed25519 was introduced in link protocol 3+). While the supported versions array at connection_or.c:2237 shows only versions {3, 4, 5}, meaning version 2 should never be negotiated by a conforming Tor instance, the code path at line 1511-1517 that rejects version 2 after a v3 TLS handshake only applies when the state is OR_CONN_STATE_OR_HANDSHAKING_V3. The state OR_CONN_STATE_SERVER_VERSIONS_WAIT also allows VERSIONS cell processing (via enter_v3_handshake_with_cell), and the version 2 code path at line 1525 remains reachable if someone modifies the or_protocol_versions array to include version 2.",
+    "impact": "This is a latent vulnerability. The retained link protocol 2 code path bypasses all Ed25519 authentication. Currently, version 2 is not in the or_protocol_versions array, so a conforming Tor server will never negotiate it. However, the dead code represents a risk: (1) if the versions array is modified to include version 2 (e.g., for backward compatibility), Ed25519 authentication would be silently bypassed; (2) the code path exists and is syntactically valid, creating maintenance risk. Link protocol 2 authentication relies solely on RSA-1024, which is weaker than the Ed25519+RSA combination used in v3+.",
+    "attack_path": [
+      "1. [Latent/Conditional] If version 2 is re-added to or_protocol_versions for any reason:",
+      "2. Attacker sends a VERSIONS cell offering only version 2.",
+      "3. Server negotiates version 2 at channeltls.c:1522.",
+      "4. At line 1525, server directly sends NETINFO and the connection is opened.",
+      "5. No CERTS cell exchange occurs, no Ed25519 verification occurs.",
+      "6. Authentication is limited to whatever the v2 TLS handshake provided (RSA-1024 only)."
+    ],
+    "evidence": [
+      {
+        "file": "src/core/or/connection_or.c",
+        "lines": "2237",
+        "code": "static const uint16_t or_protocol_versions[] = { 3, 4, 5 };"
+      },
+      {
+        "file": "src/core/or/channeltls.c",
+        "lines": "1525-1534",
+        "code": "if (chan->conn->link_proto == 2) {\n    log_info(LD_OR,\n             \"Negotiated version %d on %s; sending NETINFO.\",\n             highest_supported_version,\n             connection_describe(TO_CONN(chan->conn)));\n\n    if (connection_or_send_netinfo(chan->conn) < 0) {\n      connection_or_close_for_error(chan->conn, 0);\n      return;\n    }"
+      },
+      {
+        "file": "src/core/or/channeltls.c",
+        "lines": "1511-1518",
+        "code": "} else if (highest_supported_version < 3 &&\n             chan->conn->base_.state == OR_CONN_STATE_OR_HANDSHAKING_V3) {\n    log_fn(LOG_PROTOCOL_WARN, LD_OR,\n           \"Negotiated link protocol 2 or lower after doing a v3 TLS \"\n           \"handshake. Closing connection.\");\n    connection_or_close_for_error(chan->conn, 0);\n    return;\n  }"
+      }
+    ],
+    "remediation": "Remove the link protocol 2 code path entirely from channel_tls_process_versions_cell(). Since version 2 is no longer in the supported versions array, the code at lines 1525-1534 is unreachable dead code. Removing it eliminates the risk of accidental re-enablement and simplifies the handshake logic. Additionally, add an explicit check rejecting any negotiated version below 3, regardless of connection state."
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/feature/dirparse/parsecommon.c:163-186",
+    "title": "Router Descriptor Token Argument Parser Uses Stack-Allocated Array for 512 Pointers Without Proportional Memory Accounting",
+    "description": "The get_token_arguments() function at parsecommon.c:163 uses a stack-allocated array of 512 char* pointers (args[MAX_ARGS]) to parse whitespace-separated arguments from a single line of a directory document. While the function does bound the count at MAX_ARGS=512 (returning -1 if exceeded), the parsed arguments are then duplicated into memarea-allocated memory at line 184 (memarea_memdup(area, args, j*sizeof(char*))). A single token line with 512 arguments can thus cause allocation of 512 * sizeof(char*) = 4096 bytes for the pointer array alone, plus all the string data in the memarea. For tokens like 'family' (routerparse.c:117) which accept ARGS (unlimited arguments up to MAX_ARGS), an attacker-crafted router descriptor could include a family line with 512 entries. Since the memarea is only freed after the entire descriptor is parsed, many such tokens in a document can accumulate significant memory usage.",
+    "impact": "An attacker can craft router descriptors or other directory documents with many tokens each containing near-512 arguments to cause elevated memory consumption during parsing. While each individual allocation is bounded, the aggregate across a document with many such lines can be significant. For router descriptors, the 128KB max object size limit (MAX_UNPARSED_OBJECT_SIZE at parsecommon.c:276) and 128KB max line length (MAX_LINE_LENGTH at parsecommon.c:279) provide some mitigation, but a carefully crafted document within these limits can still cause disproportionate memory allocation in the memarea. This is more concerning for consensus documents which can be much larger.",
+    "attack_path": [
+      "1. Attacker creates a malicious router descriptor (or injects entries if operating a relay).",
+      "2. The descriptor contains lines like 'family' with hundreds of whitespace-separated arguments, each a short string.",
+      "3. When Tor clients/relays parse this descriptor via tokenize_string() -> get_next_token() -> get_token_arguments(), each such line allocates up to 512 pointers plus string data in the memarea.",
+      "4. Multiple such lines within the same document compound the memory usage.",
+      "5. The memarea is freed only after the entire document is parsed, meaning peak memory usage can be significant.",
+      "6. A directory authority caching and re-distributing such descriptors amplifies the impact to all clients downloading the consensus."
+    ],
+    "evidence": [
+      {
+        "file": "src/feature/dirparse/parsecommon.c",
+        "lines": "167-186",
+        "code": "#define MAX_ARGS 512\n  char *mem = memarea_strndup(area, s, eol-s);\n  char *cp = mem;\n  int j = 0;\n  char *args[MAX_ARGS];\n  while (*cp) {\n    if (j == MAX_ARGS)\n      return -1;\n    args[j++] = cp;\n    cp = (char*)find_whitespace(cp);\n    if (!cp || !*cp)\n      break;\n    *cp++ = '\\0';\n    cp = (char*)eat_whitespace(cp);\n  }\n  tok->n_args = j;\n  tok->args = memarea_memdup(area, args, j*sizeof(char*));"
+      },
+      {
+        "file": "src/feature/dirparse/routerparse.c",
+        "lines": "117",
+        "code": "T01(\"family\",              K_FAMILY,              ARGS,    NO_OBJ ),"
+      },
+      {
+        "file": "src/feature/dirparse/parsecommon.c",
+        "lines": "276-279",
+        "code": "#define MAX_UNPARSED_OBJECT_SIZE (128*1024)\n  /** Reject any line at least this big; it is probably an overflow, an\n   * attack, a bug, or some other nonsense. */\n#define MAX_LINE_LENGTH (128*1024)"
+      }
+    ],
+    "remediation": "Reduce MAX_ARGS to a more reasonable value (e.g., 64 or 128) that accommodates legitimate use cases while limiting abuse potential. For the 'family' keyword specifically, consider implementing a dedicated parser with its own memory limits rather than using the generic argument parser. Additionally, track total memarea size during parsing and abort if it exceeds a configurable threshold."
+  }
+]
