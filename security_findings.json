@@ -1,0 +1,141 @@
+[
+  {
+    "severity": "medium",
+    "location": "src/core/or/congestion_control_vegas.c:510",
+    "title": "Vegas cwnd uint64 underflow at delta-threshold causes unbounded congestion window",
+    "description": "In congestion_control_vegas_process_sendme(), when queue_use exceeds the delta threshold, cwnd is set via: cc->cwnd = vegas_bdp(cc) + cc->vegas_params.delta - CWND_INC(cc). All operands are unsigned 64-bit. When vegas_bdp(cc) + delta < CWND_INC(cc), this wraps to a value near UINT64_MAX. The subsequent floor clamp at line 582 (cc->cwnd = MAX(cc->cwnd, cc->cwnd_min)) fails to correct this because the wrapped value exceeds cwnd_min. The cwnd_max clamp in congestion_control_dispatch_cc_alg (congestion_control_common.c:982) would eventually cap it to cwnd_max (default INT32_MAX), but this still grants an enormous send window. This is reachable when BDP estimates are near zero (e.g., during clock stalls or idle circuits that suddenly become active) and the consensus allows delta values near zero (minimum is 0 per networkstatus_get_param at vegas.c:190-192).",
+    "impact": "A relay (exit) could engineer conditions where the origin's congestion window inflates to INT32_MAX cells (~1 GB of data), enabling the exit to flood the circuit far beyond its intended capacity. This can exhaust relay memory and bandwidth, enabling targeted denial-of-service against specific relays or the network at large.",
+    "attack_path": [
+      "1. Malicious exit relay negotiates congestion control with the origin client",
+      "2. Exit delays SENDME acknowledgments to manipulate RTT estimates, causing BDP to drop to near 0",
+      "3. Exit then sends a burst that causes queue_use > delta",
+      "4. The cwnd assignment at line 510 underflows: vegas_bdp(0) + delta(small) - CWND_INC(1) wraps to ~UINT64_MAX",
+      "5. The MAX clamp at line 582 keeps the wrapped value since UINT64_MAX > cwnd_min",
+      "6. congestion_control_dispatch_cc_alg caps at cwnd_max (INT32_MAX), but this is still an enormous window",
+      "7. The origin now believes it can send INT32_MAX cells in-flight, overwhelming downstream relays"
+    ],
+    "evidence": [
+      "congestion_control_vegas.c:510 — cc->cwnd = vegas_bdp(cc) + cc->vegas_params.delta - CWND_INC(cc); // unsigned arithmetic, no underflow guard",
+      "congestion_control_vegas.c:582 — cc->cwnd = MAX(cc->cwnd, cc->cwnd_min); // ineffective when cwnd has wrapped to near-max",
+      "congestion_control_vegas.c:190-192 — delta minimum is 0 per networkstatus_get_param",
+      "congestion_control_st.h:118 — uint64_t cwnd; // unsigned type enables wrap",
+      "congestion_control_common.c:982-987 — cwnd clamped to cwnd_max (INT32_MAX) but only after the underflow"
+    ],
+    "remediation": "Add a saturation check before the subtraction: if (vegas_bdp(cc) + cc->vegas_params.delta <= CWND_INC(cc)) cc->cwnd = cc->cwnd_min; else cc->cwnd = vegas_bdp(cc) + cc->vegas_params.delta - CWND_INC(cc);"
+  },
+  {
+    "severity": "medium",
+    "location": "src/core/or/congestion_control_vegas.c:425,615",
+    "title": "Vegas inflight counter uint64 underflow on clock-stall early-return path",
+    "description": "In congestion_control_vegas_process_sendme(), cc->inflight is decremented by cc->sendme_inc at two points (lines 425 and 615). Both use unsigned subtraction: cc->inflight = cc->inflight - cc->sendme_inc. At line 425, this decrement occurs on an early-return path when congestion_control_update_circuit_estimates() returns false (e.g., during monotonic clock stalls or jumps, as detected by time_delta_stalled_or_jumped()). If the clock stalls cause multiple consecutive SENDMEs to take the early-return path, inflight is decremented each time without the full algorithm running. This can drive inflight below sendme_inc, causing unsigned wrap to near-UINT64_MAX.",
+    "impact": "An underflowed inflight counter has cascading effects: (1) congestion_control_get_package_window() at common.c:524 computes cwnd - inflight, which would underflow to 0 (since inflight > cwnd), halting cell sending; (2) circuit_sent_cell_for_sendme() at common.c:595 checks (cc->inflight+1) % cc->sendme_inc, and with near-max inflight this produces unpredictable modular results, corrupting SENDME digest recording; (3) cwnd_became_full() at vegas.c:341 checks inflight + gap >= cwnd, which would be true with huge inflight, causing cwnd to grow without bound during slow start.",
+    "attack_path": [
+      "1. An exit relay connects to a client via a congestion-controlled circuit",
+      "2. The client sends data, incrementing cc->inflight for each cell sent",
+      "3. The exit acknowledges with valid SENDMEs",
+      "4. If the client experiences a monotonic clock stall (VM migration, suspend/resume, NTP jump), time_delta_stalled_or_jumped() returns true",
+      "5. congestion_control_update_circuit_estimates() returns false, taking the early return at line 424",
+      "6. inflight is decremented at line 425 even though no RTT/BDP update occurred",
+      "7. After enough stalled SENDMEs, inflight underflows past zero to near-UINT64_MAX",
+      "8. Subsequent behavior is corrupted: window calculations, SENDME timing, and cwnd updates all malfunction"
+    ],
+    "evidence": [
+      "congestion_control_vegas.c:424-426 — early return path decrements inflight without full algorithm processing",
+      "congestion_control_vegas.c:615 — normal path also decrements inflight with same unsigned subtraction",
+      "congestion_control_st.h:121 — uint64_t inflight; // unsigned type enables wrap",
+      "congestion_control_common.c:700-711 — time_delta_stalled_or_jumped() causes update_circuit_estimates to return false on clock stalls"
+    ],
+    "remediation": "Guard the subtraction with a saturation check: cc->inflight = (cc->inflight >= cc->sendme_inc) ? cc->inflight - cc->sendme_inc : 0;"
+  },
+  {
+    "severity": "medium",
+    "location": "src/core/or/relay.c:1916,1943",
+    "title": "TRUNCATE and TRUNCATED cells read body without length validation",
+    "description": "The TRUNCATE handler at relay.c:1916 reads `uint8_t trunc_reason = get_uint8(msg->body)` and the TRUNCATED handler at relay.c:1943 reads `get_uint8(msg->body)` without first checking that msg->length >= 1. Contrast with the END handler at relay.c:1785 which correctly checks: `reason = msg->length > 0 ? get_uint8(msg->body) : END_STREAM_REASON_MISC`. When a zero-length TRUNCATE cell is received, the code reads the first byte of cell padding (random or zero-filled data) as the destruction reason. This reason is then passed to channel_send_destroy() for TRUNCATE, or to circuit_mark_for_close() with END_CIRC_REASON_FLAG_REMOTE for TRUNCATED.",
+    "impact": "For TRUNCATE: a zero-length cell causes an unpredictable reason byte (from padding) to be sent in the DESTROY cell to the next hop. Per tor-spec, destroy reasons should be one of the defined END_CIRC_REASON values; an out-of-range value could trigger unexpected behavior or log noise on the receiving relay. For TRUNCATED: the garbage reason byte is OR'd with END_CIRC_REASON_FLAG_REMOTE (0x100) and passed to circuit_mark_for_close_, where out-of-range reason values are clamped to END_CIRC_REASON_NONE with a BUG warning. A client could use crafted zero-length TRUNCATED cells to trigger BUG log warnings on an origin node, potentially useful for fingerprinting.",
+    "attack_path": [
+      "1. Attacker sends a TRUNCATE relay cell with length=0 to a relay",
+      "2. Relay reads msg->body[0] which contains random padding, not a valid reason",
+      "3. Relay passes this random byte as trunc_reason to channel_send_destroy()",
+      "4. DESTROY cell with invalid reason is sent to next hop",
+      "5. For TRUNCATED: client reads padding byte as reason, potentially out of range",
+      "6. circuit_mark_for_close_ logs a BUG warning for out-of-range reason"
+    ],
+    "evidence": [
+      "relay.c:1916 — uint8_t trunc_reason = get_uint8(msg->body); // no length check",
+      "relay.c:1943 — circuit_truncated(TO_ORIGIN_CIRCUIT(circ), get_uint8(msg->body)); // no length check",
+      "relay.c:1785 — reason = msg->length > 0 ? get_uint8(msg->body) : END_STREAM_REASON_MISC; // correct pattern",
+      "relay_msg_st.h:40 — Code MUST NOT access any part of body beyond the first length bytes"
+    ],
+    "remediation": "Add length validation before reading body, matching the END cell pattern: for TRUNCATE: uint8_t trunc_reason = msg->length > 0 ? get_uint8(msg->body) : END_CIRC_REASON_NONE; for TRUNCATED: circuit_truncated(..., msg->length > 0 ? get_uint8(msg->body) : END_CIRC_REASON_NONE);"
+  },
+  {
+    "severity": "medium",
+    "location": "src/core/or/command.c:458-482",
+    "title": "Relay forwards duplicate CREATED cells without state tracking, enabling forced circuit closure",
+    "description": "command_process_created_cell() at command.c:415 handles CREATED cells from the next hop. For non-origin circuits (relay case at line 458-482), it packages the CREATED cell as EXTENDED2 and sends it to the origin without any state check to verify this is the first CREATED response. After the first CREATED is forwarded, the circuit's n_circ_id and n_chan remain set, so subsequent CREATED cells from the same next hop pass the direction check at line 429 and are forwarded as additional EXTENDED2 cells. The origin processes the duplicate EXTENDED2 through circuit_finish_handshake() which calls cpath_get_next_non_open_hop() (circuitbuild.c:1274). With all hops already open, this returns NULL and the circuit is closed with END_CIRC_REASON_TORPROTOCOL.",
+    "impact": "A malicious next-hop relay can force the origin to close any circuit that passes through it, at any time after the circuit is built, by replaying a CREATED2 cell. Unlike sending DESTROY (which is also available to a malicious relay), this triggers a TORPROTOCOL error in the origin's cpath handshake logic, which may cause the origin to mark the guard or middle relay as suspicious via pathbias detection, rather than blaming the actual malicious hop. This can be used to manipulate path bias statistics and degrade trust in honest relays.",
+    "attack_path": [
+      "1. Malicious relay is the next hop after a target relay in a circuit",
+      "2. Circuit is built normally: CREATE2 sent, CREATED2 received and forwarded as EXTENDED2",
+      "3. After the circuit is fully built and in use, the malicious relay sends another CREATED2 cell with the same circ_id",
+      "4. The relay (previous hop) receives it, passes the n_circ_id/n_chan check at command.c:429",
+      "5. Relay packages it as another EXTENDED2 and sends it to the origin",
+      "6. Origin's circuit_finish_handshake() finds no non-open hops (circuitbuild.c:1275)",
+      "7. Circuit is closed with TORPROTOCOL error, potentially misattributed by pathbias"
+    ],
+    "evidence": [
+      "command.c:429-434 — direction check only verifies n_circ_id/n_chan match, no state validation",
+      "command.c:458-482 — relay unconditionally formats and sends EXTENDED2 for any CREATED2 received",
+      "circuitbuild.c:1274-1278 — cpath_get_next_non_open_hop returns NULL when circuit is fully built, causing TORPROTOCOL close"
+    ],
+    "remediation": "Add state tracking for the relay case: after forwarding the first CREATED cell as EXTENDED, clear n_circ_id or set a flag preventing duplicate processing. Alternatively, check circ->state != CIRCUIT_STATE_OPEN before processing CREATED on relay circuits, or verify that n_hop is still set."
+  },
+  {
+    "severity": "low",
+    "location": "src/core/or/sendme.c:262-266",
+    "title": "SENDME version switch default case falls through to 'valid' without digest verification",
+    "description": "In sendme_is_valid(), after popping the circuit digest at line 242, the version switch (lines 252-267) validates versions 0 and 1 explicitly. The default case at line 262 logs a warning and calls tor_assert_nonfatal_unreached(), but does NOT goto invalid. Instead, it falls through with 'break' to the 'Valid cell' code at line 269 which returns true. This means an unknown SENDME version would be accepted as valid without any digest verification, consuming a digest entry from the list. Currently guarded by cell_version_can_be_handled() which rejects versions > SENDME_MAX_SUPPORTED_VERSION (currently 1), but this is a latent vulnerability: if SENDME_MAX_SUPPORTED_VERSION is increased to support version 2 without adding a case to this switch, version 2 SENDMEs would bypass digest authentication.",
+    "impact": "If triggered (requires increasing SENDME_MAX_SUPPORTED_VERSION without updating the switch), an attacker could send unauthenticated SENDME cells that bypass v1 digest verification. This would allow arbitrary inflation of the circuit package_window (via sendme_process_circuit_level_impl incrementing package_window by CIRCWINDOW_INCREMENT per accepted SENDME), enabling the attacker to request and receive unbounded data from the circuit.",
+    "attack_path": [
+      "1. [Requires future code change] SENDME_MAX_SUPPORTED_VERSION is increased to 2+",
+      "2. Attacker crafts SENDME cell with version = 2 (or higher supported version)",
+      "3. cell_version_can_be_handled() accepts it (version <= MAX)",
+      "4. A digest is popped from sendme_last_digests (line 242)",
+      "5. Switch default case fires: tor_assert_nonfatal_unreached() logs but continues",
+      "6. Falls through to 'Valid cell' at line 269, returns true",
+      "7. SENDME is processed without digest verification",
+      "8. Attacker repeats to inflate package_window without sending any authenticated data"
+    ],
+    "evidence": [
+      "sendme.c:252-267 — switch(cell_version) default case uses break instead of goto invalid",
+      "sendme.c:269-272 — 'Valid cell' label reached by default fall-through, returns true",
+      "sendme.c:46 — SENDME_MAX_SUPPORTED_VERSION = 1 (current guard)"
+    ],
+    "remediation": "Change the default case to 'goto invalid' instead of 'break'. This ensures that any unhandled version is treated as invalid regardless of the version range check."
+  },
+  {
+    "severity": "low",
+    "location": "src/core/or/relay.c:1869-1900",
+    "title": "EXTENDED/EXTENDED2 missing stream_id==0 validation enables silent circuit-build stall",
+    "description": "The EXTENDED/EXTENDED2 handler at relay.c:1869-1900 does not validate that msg->stream_id is 0. Unlike EXTEND/EXTEND2 which explicitly checks 'if (msg->stream_id)' at line 1838 and drops the cell, EXTENDED/EXTENDED2 accepts any stream_id. When an EXTENDED2 cell arrives with a non-zero stream_id matching a stream in a non-open state (e.g., AP_CONN_STATE_CONNECT_WAIT), the cell is routed to connection_edge_process_relay_cell_not_open() instead of handle_relay_msg(). This function does not recognize EXTENDED2, so it is silently dropped at line 1526-1530 with only a protocol warning log. The circuit build then stalls because the handshake completion never happens.",
+    "impact": "A malicious middle relay that can guess or infer a pending stream_id on the origin circuit can prevent circuit extension by crafting an EXTENDED2 cell with that stream_id. The circuit build silently stalls without an explicit error, causing timeout-based circuit closure rather than an immediate clean failure. This is a low-probability attack because the relay would need to guess a 16-bit stream_id matching a pending stream, but it degrades from impossible to probabilistic (~1/65535 per pending stream).",
+    "attack_path": [
+      "1. Origin client builds a circuit through a malicious middle relay",
+      "2. Origin has one or more pending streams (CONNECT_WAIT or RESOLVE state) on the circuit",
+      "3. The malicious relay receives CREATED2 from the next hop",
+      "4. Instead of packaging it with stream_id=0, the relay crafts EXTENDED2 with a guessed stream_id",
+      "5. Origin decrypts the relay cell, relay_lookup_conn() finds the matching pending stream",
+      "6. connection_edge_process_relay_cell_not_open() is called instead of handle_relay_msg()",
+      "7. EXTENDED2 is not handled by the not_open function, silently dropped at line 1526",
+      "8. Circuit handshake never completes, eventually times out"
+    ],
+    "evidence": [
+      "relay.c:1838 — EXTEND/EXTEND2 checks: if (msg->stream_id) { ... Dropping ... }",
+      "relay.c:1869-1900 — EXTENDED/EXTENDED2 handler: no stream_id check",
+      "relay.c:1526-1530 — Unrecognized command in not_open handler is silently dropped",
+      "relay.c:2155-2168 — Non-open conn dispatches to connection_edge_process_relay_cell_not_open"
+    ],
+    "remediation": "Add stream_id validation to the EXTENDED/EXTENDED2 handler, matching the EXTEND pattern: if (msg->stream_id) { log_fn(LOG_PROTOCOL_WARN, ...); return 0; }. Alternatively, add EXTENDED/EXTENDED2 to the stream_id==0 enforcement check at line 2055-2068 (but inverted: these should require stream_id==0)."
+  }
+]
