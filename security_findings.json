@@ -1,0 +1,249 @@
+[
+  {
+    "severity": "HIGH",
+    "location": "src/app/config/config.c:7513",
+    "title": "Integer truncation in init_cookie_authentication causes heap buffer overflow for large headers",
+    "description": "The function init_cookie_authentication() declares the combined length of the cookie file content as `char cookie_file_str_len = strlen(header) + cookie_len;`. The `char` type can only hold values -128 to 127 (signed) or 0 to 255 (unsigned). When the sum of `strlen(header)` and `cookie_len` exceeds the range of `char`, the value silently truncates, causing `tor_malloc(cookie_file_str_len)` to allocate a buffer smaller than needed. The subsequent `memcpy` calls then write `strlen(header) + cookie_len` bytes into this undersized buffer, producing a heap buffer overflow. With current callers (control port: header=\"\",cookie=32; ExtORPort: header=32bytes,cookie=32), the sum is 32 or 64, which fits in `char`. However, this is a latent vulnerability: any future caller (or modification to the header constant) that pushes the total above 127 (signed char platforms) or 255 (unsigned char) triggers exploitable heap corruption. The function's public API accepts arbitrary header strings, making this a dangerous interface contract violation.",
+    "impact": "Heap buffer overflow leading to potential arbitrary code execution. The attacker would need to influence the header length (e.g., via a new caller or a modified constant). Currently dormant but the function signature does not prevent misuse.",
+    "attack_path": [
+      "1. A new feature or modification increases the cookie header string beyond 95 bytes (with 32-byte cookie)",
+      "2. strlen(header) + cookie_len overflows the `char` type, truncating to a small positive value",
+      "3. tor_malloc() allocates a small buffer",
+      "4. memcpy writes full header + cookie bytes into the undersized buffer",
+      "5. Heap metadata corruption enables arbitrary code execution"
+    ],
+    "evidence": [
+      {
+        "file": "src/app/config/config.c",
+        "line": 7513,
+        "code": "char cookie_file_str_len = strlen(header) + cookie_len;",
+        "note": "cookie_file_str_len is `char` (8-bit) instead of `size_t` or `int`. strlen() returns size_t, cookie_len is int, sum is stored in char with silent truncation."
+      },
+      {
+        "file": "src/app/config/config.c",
+        "line": 7514,
+        "code": "char *cookie_file_str = tor_malloc(cookie_file_str_len);",
+        "note": "Allocation uses the truncated length. If truncated to a small value, the buffer is undersized."
+      },
+      {
+        "file": "src/app/config/config.c",
+        "lines": "7535-7536",
+        "code": "memcpy(cookie_file_str, header, strlen(header));\nmemcpy(cookie_file_str+strlen(header), *cookie_out, cookie_len);",
+        "note": "These memcpy calls write the full original lengths into the potentially undersized buffer."
+      },
+      {
+        "file": "src/app/config/config.c",
+        "line": 7558,
+        "code": "memwipe(cookie_file_str, 0, cookie_file_str_len);",
+        "note": "memwipe also uses the truncated length, so wiping is incomplete — residual cookie material may remain on heap."
+      },
+      {
+        "file": "src/feature/relay/ext_orport.c",
+        "lines": "100-102",
+        "code": "#define EXT_OR_PORT_AUTH_COOKIE_HEADER_LEN 32\n#define EXT_OR_PORT_AUTH_COOKIE_HEADER \"! Extended ORPort Auth Cookie !\\x0a\"",
+        "note": "Current caller: header=32 bytes + cookie=32 bytes = 64, fits in char. But only 63 bytes of headroom remain before overflow on signed-char platforms."
+      }
+    ],
+    "remediation": "Change the type of `cookie_file_str_len` from `char` to `size_t` (line 7513). Also use `size_t` for the `cookie_len` parameter type in the function signature."
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/lib/process/pidfile.c:35",
+    "title": "PID file write via fopen() follows symlinks, enabling local file overwrite",
+    "description": "The write_pidfile() function uses fopen(filename, \"w\") to create the PID file. On Unix systems, fopen() follows symbolic links. If a local attacker creates a symlink at the PID file path pointing to a target file (e.g., /etc/crontab, another user's file), Tor will truncate and overwrite that file with its PID number. The PID file path is configurable via the `PidFile` torrc option, but defaults to a path in the data directory. The data directory permissions are checked, but the PID file itself could be outside the data directory or in a directory with lax permissions. Additionally, there is a TOCTOU race: Tor does not check whether the PID file path is a symlink before writing.",
+    "impact": "Local privilege escalation or denial of service. An attacker with write access to the directory containing the PID file can cause Tor (typically running as a dedicated user) to overwrite arbitrary files with a PID string. This can corrupt system configuration files or other users' data.",
+    "attack_path": [
+      "1. Attacker identifies Tor's PidFile path (from torrc or default)",
+      "2. Attacker creates a symlink: ln -s /etc/crontab /var/run/tor/tor.pid",
+      "3. Tor starts and calls write_pidfile()",
+      "4. fopen() follows the symlink and truncates /etc/crontab",
+      "5. fprintf() writes PID number to the target file, corrupting it"
+    ],
+    "evidence": [
+      {
+        "file": "src/lib/process/pidfile.c",
+        "lines": "31-51",
+        "code": "int write_pidfile(const char *filename) {\n  FILE *pidfile;\n  if ((pidfile = fopen(filename, \"w\")) == NULL) {\n    ...\n  } else {\n    int pid = (int)getpid();\n    int rv = 0;\n    if (fprintf(pidfile, \"%d\\n\", pid) < 0) rv = -1;\n    if (fclose(pidfile) < 0) rv = -1;\n    return rv;\n  }\n}",
+        "note": "Uses fopen() which follows symlinks. No O_NOFOLLOW, no lstat() check, no use of open()+fdopen() with O_NOFOLLOW."
+      },
+      {
+        "file": "src/app/config/config.c",
+        "lines": "2243-2248",
+        "code": "if (options->PidFile && !sandbox_is_active()) {\n  if (write_pidfile(options->PidFile) < 0) {\n    log_err(LD_CONFIG, \"Unable to write PIDFile %s\", escaped(options->PidFile));\n    return -1;\n  }\n}",
+        "note": "PidFile path is user-configurable. No symlink validation before write."
+      },
+      {
+        "file": "src/app/main/shutdown.c",
+        "line": 67,
+        "code": "tor_remove_file(options->PidFile);",
+        "note": "On shutdown, the PID file is removed. If it's a symlink, this removes the symlink itself (not the target), but the target was already corrupted by the write."
+      }
+    ],
+    "remediation": "Use open() with O_NOFOLLOW|O_WRONLY|O_CREAT|O_TRUNC and fdopen() instead of fopen(). Alternatively, use lstat() to verify the path is not a symlink before opening."
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/feature/keymgt/loadkey.c:54-108",
+    "title": "TOCTOU race condition in RSA key file loading allows key substitution",
+    "description": "The function init_key_from_file() uses file_status(fname) to check whether a key file exists and what type it is, then separately calls crypto_pk_read_private_key_from_filename() or crypto_pk_write_private_key_to_filename() to read or write the key. Between the check and the use, a local attacker with filesystem access could swap the file (e.g., replace it with a symlink to a different key, or delete and recreate it). On the write path (FN_NOENT case), an attacker could create a symlink at the key path between the file_status check and the write, causing Tor to write the private key to an attacker-controlled location. On the read path (FN_FILE case), the attacker could swap in a weak or known key after the status check.",
+    "impact": "Private key disclosure (if written to attacker-controlled location via symlink), or use of attacker-controlled keys (if key file swapped before read). Requires local filesystem access to the key directory.",
+    "attack_path": [
+      "1. Attacker monitors for Tor startup or key generation",
+      "2. Between file_status(fname) returning FN_NOENT and crypto_pk_write_private_key_to_filename()",
+      "3. Attacker creates symlink: ln -s /tmp/attacker_readable /var/lib/tor/keys/secret_id_key",
+      "4. Tor writes the freshly generated private key to the attacker's file",
+      "5. Attacker reads the private key and can impersonate the relay"
+    ],
+    "evidence": [
+      {
+        "file": "src/feature/keymgt/loadkey.c",
+        "lines": "54-98",
+        "code": "switch (file_status(fname)) {\n  case FN_DIR:\n  case FN_ERROR:\n    ...\n  case FN_NOENT:\n  case FN_EMPTY:\n    if (generate) {\n      ...\n      if (crypto_pk_write_private_key_to_filename(prkey, fname)) { ... }\n    }\n    ...\n  case FN_FILE:\n    if (crypto_pk_read_private_key_from_filename(prkey, fname)) { ... }\n}",
+        "note": "file_status() and the file operation are not atomic. No symlink checks, no O_NOFOLLOW."
+      },
+      {
+        "file": "src/feature/keymgt/loadkey.c",
+        "lines": "312-314",
+        "code": "if (strcmp(fname, encrypted_fname))\n  unlink(fname);",
+        "note": "In write_secret_key(), unlink() follows symlinks partially — it removes the symlink itself, but if an attacker races to replace the file with a symlink, the unlink could remove the wrong entity."
+      },
+      {
+        "file": "src/lib/fs/files.h",
+        "lines": "70-72",
+        "code": "#define OPEN_FLAGS_REPLACE (O_WRONLY|O_CREAT|O_TRUNC)\n#define OPEN_FLAGS_APPEND (O_WRONLY|O_CREAT|O_APPEND)\n#define OPEN_FLAGS_DONT_REPLACE (O_CREAT|O_EXCL|O_APPEND|O_WRONLY)",
+        "note": "None of the standard file writing flags include O_NOFOLLOW, so all file writes throughout Tor follow symlinks."
+      }
+    ],
+    "remediation": "Use O_NOFOLLOW in open flags when writing key files. Combine the existence check and open into a single atomic operation using open() with appropriate flags (O_CREAT|O_EXCL for new files). Verify the key directory has restrictive permissions (0700) and is not a symlink."
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/lib/evloop/token_bucket.c:88-94",
+    "title": "Integer overflow in token bucket refill when bucket is deeply negative",
+    "description": "In token_bucket_raw_refill_steps(), the computation `cfg->rate * elapsed` uses uint32_t arithmetic for both operands. When the bucket value is deeply negative (int32_t), the gap calculation `((size_t)cfg->burst) - ((size_t)bucket->bucket)` produces a very large size_t value (because casting a negative int32_t to size_t yields a huge number on 64-bit platforms). This causes the guard check `elapsed > gap / cfg->rate` to almost always be false (since gap is enormous), so the else branch executes `bucket->bucket += cfg->rate * elapsed`. If rate * elapsed overflows uint32_t, the addition adds a wrong (wrapped) value to the bucket, causing the bucket to refill incorrectly. The bucket allows going negative via token_bucket_raw_dec(), so deeply negative values are reachable during heavy traffic bursts.",
+    "impact": "Rate limiting malfunction. The token bucket may either under-fill (allowing less traffic than configured, causing denial of service to legitimate connections) or over-fill (allowing more traffic than configured, bypassing rate limits). The severity depends on the specific rate and elapsed values.",
+    "attack_path": [
+      "1. Heavy traffic burst causes bucket to go deeply negative via token_bucket_raw_dec()",
+      "2. A large time interval elapses (e.g., due to system suspend/resume or clock adjustment)",
+      "3. token_bucket_raw_refill_steps() is called with large elapsed value",
+      "4. gap = (size_t)burst - (size_t)negative_bucket = huge value due to unsigned arithmetic",
+      "5. Guard check `elapsed > gap/rate` fails because gap is enormous",
+      "6. `rate * elapsed` overflows uint32_t, wrapping to incorrect value",
+      "7. Bucket gets wrong refill amount, disrupting rate limiting"
+    ],
+    "evidence": [
+      {
+        "file": "src/lib/evloop/token_bucket.c",
+        "lines": "88-94",
+        "code": "const size_t gap = ((size_t)cfg->burst) - ((size_t)bucket->bucket);\nif (elapsed > gap / cfg->rate) {\n  bucket->bucket = cfg->burst;\n} else {\n  bucket->bucket += cfg->rate * elapsed;\n}",
+        "note": "When bucket->bucket is negative (e.g., -1000), (size_t)(-1000) is ~18 quintillion on 64-bit. gap becomes enormous, the guard never triggers, and rate*elapsed may overflow uint32_t."
+      },
+      {
+        "file": "src/lib/evloop/token_bucket.h",
+        "lines": "22-28",
+        "code": "typedef struct token_bucket_cfg_t {\n  uint32_t rate;\n  int32_t burst;\n} token_bucket_cfg_t;\ntypedef struct token_bucket_raw_t {\n  int32_t bucket;\n} token_bucket_raw_t;",
+        "note": "rate is uint32_t, bucket is int32_t. Mixing signed/unsigned types in the refill computation."
+      },
+      {
+        "file": "src/lib/evloop/token_bucket.c",
+        "lines": "103-111",
+        "code": "int token_bucket_raw_dec(token_bucket_raw_t *bucket, ssize_t n) {\n  if (BUG(n < 0)) return 0;\n  const int becomes_empty = bucket->bucket > 0 && n >= bucket->bucket;\n  bucket->bucket -= n;\n  return becomes_empty;\n}",
+        "note": "Decrement can make bucket arbitrarily negative, setting up the conditions for the overflow."
+      }
+    ],
+    "remediation": "When bucket is negative, compute the gap as `(int64_t)cfg->burst - (int64_t)bucket->bucket` using a signed 64-bit type to avoid the unsigned wraparound. Alternatively, if bucket is negative and elapsed*rate would exceed the gap to burst, simply set bucket = burst. Perform the multiplication in 64-bit to prevent overflow: `bucket->bucket += (int32_t)MIN((int64_t)cfg->rate * elapsed, (int64_t)cfg->burst - bucket->bucket);`"
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/lib/encoding/confline.c:386-400",
+    "title": "Configuration line continuation parsing allows comment injection to hide malicious directives",
+    "description": "The torrc parser handles line continuations (backslash-newline) in a way that interacts unexpectedly with comment handling. When a continuation line is active (backslash-newline was seen), the parser allows '#' characters within the continued value, treating text from '#' to the next newline as a comment that is stripped out. This means an attacker who can append to a torrc file (e.g., via a shared include directory, or via a log injection that gets incorporated into SAVECONF) can craft a value that contains a '#' followed by a newline and a new directive, which gets silently folded into the previous option's value (with the '#' section removed). The continuation comment-stripping also processes these comments AFTER the initial parsing, in a second pass over the value string, creating a discrepancy between what the initial parse sees and what the final value contains.",
+    "impact": "Configuration injection through include files or shared configuration. An attacker who can influence an included configuration file could craft values that, after comment stripping in continuation mode, produce different effective configuration than what a human reader would expect from the file contents.",
+    "attack_path": [
+      "1. Attacker gains write access to a file in a %include directory",
+      "2. Attacker writes: SocksPort 9050 \\\n# comment hiding \\n0.0.0.0:9050",
+      "3. The continuation parser processes the backslash-newlines and strips # comments",
+      "4. The effective value becomes 'SocksPort 9050 0.0.0.0:9050' (binding to all interfaces)",
+      "5. A human reviewer sees only the comment and doesn't notice the hidden binding"
+    ],
+    "evidence": [
+      {
+        "file": "src/lib/encoding/confline.c",
+        "lines": "386-400",
+        "code": "while (*line && *line != '\\n' && (*line != '#' || continuation)) {\n  if (*line == '\\\\' && line[1] == '\\n') {\n    continuation = 1;\n    line += 2;\n  } else if (*line == '#') {\n    do { ++line; } while (*line && *line != '\\n');\n    if (*line == '\\n') ++line;\n  } else {\n    ++line;\n  }\n}",
+        "note": "When continuation=1, '#' does not terminate parsing — instead the comment is consumed and the parser continues on the next line. This means text after a '#' on a continuation line is stripped, but parsing continues past it."
+      },
+      {
+        "file": "src/lib/encoding/confline.c",
+        "lines": "415-432",
+        "code": "if (continuation) {\n  char *v_out, *v_in;\n  v_out = v_in = *value_out;\n  while (*v_in) {\n    if (*v_in == '#') {\n      do { ++v_in; } while (*v_in && *v_in != '\\n');\n      if (*v_in == '\\n') ++v_in;\n    } else if (v_in[0] == '\\\\' && v_in[1] == '\\n') {\n      v_in += 2;\n    } else {\n      *v_out++ = *v_in++;\n    }\n  }\n  *v_out = '\\0';\n}",
+        "note": "Second-pass comment stripping in the value. Comments embedded via continuation lines are removed, potentially concatenating segments that appear separated by comments."
+      }
+    ],
+    "remediation": "Document the continuation+comment interaction clearly. Consider disallowing '#' within continuation lines, or at minimum ensuring that the parser's behavior matches what a human reader would expect. The %include mechanism should validate that included paths are within expected directories."
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/lib/compress/compress_buf.c:30-83",
+    "title": "Streaming decompression via buf_add_compress lacks independent output size limit",
+    "description": "The buf_add_compress() function used for streaming compression/decompression into network buffers has no independent check on the total output size. While the underlying compression backends (zlib, lzma, zstd) have compression bomb detection via tor_compress_is_compression_bomb(), the buf_add_compress function itself does not enforce any output size limit. It relies entirely on the backend bomb detection, which uses a ratio-based check that only triggers after CHECK_FOR_COMPRESSION_BOMB_AFTER (5 MB) of output. This means an attacker can craft compressed data that decompresses to just under the bomb detection threshold multiplied across multiple streaming calls, potentially consuming significant memory. The function is called from connection_write_to_buf_impl_ for directory responses, which handles network data from other Tor nodes.",
+    "impact": "Memory exhaustion denial of service. An attacker can craft compressed directory data that produces up to 5 MB * MAX_UNCOMPRESSION_FACTOR (25) = 125 MB of output per stream before bomb detection triggers. Multiple concurrent connections could amplify this significantly.",
+    "attack_path": [
+      "1. Malicious directory server or relay sends compressed response data",
+      "2. Client processes the response through buf_add_compress() in streaming mode",
+      "3. buf_add_compress() keeps allocating new buffer chunks without an absolute size limit",
+      "4. Each streaming call produces output below the per-call bomb threshold",
+      "5. Total memory consumption grows until bomb detection fires or OOM occurs"
+    ],
+    "evidence": [
+      {
+        "file": "src/lib/compress/compress_buf.c",
+        "lines": "30-83",
+        "code": "int buf_add_compress(buf_t *buf, tor_compress_state_t *state, const char *data, size_t data_len, const int done) {\n  ...\n  do {\n    ...\n    buf_add_chunk_with_capacity(buf, cap, 1);\n    ...\n    switch (tor_compress_process(state, ...)) {\n      case TOR_COMPRESS_BUFFER_FULL:\n        if (avail) { need_new_chunk = 1; }\n        ...\n    }\n    buf->datalen += old_avail - avail;\n    ...\n  } while (!over);\n}",
+        "note": "No check on buf->datalen against a maximum. New chunks are allocated as needed without bound."
+      },
+      {
+        "file": "src/lib/compress/compress.c",
+        "lines": "60-61",
+        "code": "#define MAX_UNCOMPRESSION_FACTOR 25\n#define CHECK_FOR_COMPRESSION_BOMB_AFTER (5 * 1024 * 1024)",
+        "note": "Bomb detection only triggers after 5 MB of output. An attacker can stay just below the ratio limit while producing large output."
+      }
+    ],
+    "remediation": "Add an absolute maximum output size check in buf_add_compress(). When buf->datalen exceeds a configured maximum (e.g., MaxConsensusSize or a hardcoded limit), return -1 to abort decompression regardless of the compression ratio."
+  },
+  {
+    "severity": "MEDIUM",
+    "location": "src/app/config/statefile.c:439-498",
+    "title": "State file parsing accepts and preserves arbitrary unrecognized key-value pairs",
+    "description": "The or_state_load() function reads the state file and passes unrecognized keys to the ExtraLines field (via the config_format_t extra member). These extra lines are preserved across state file rewrites, and are only filtered against a small hardcoded list of obsolete keys (or_state_remove_obsolete_lines). This means that if an attacker gains write access to the state file (e.g., via a local privilege escalation, race condition on the data directory, or exploiting another vulnerability), they can inject arbitrary key-value pairs that persist indefinitely. While these extra lines are not directly interpreted as configuration, they are loaded into memory and written back on each save cycle, and future Tor versions might give them meaning. Additionally, the state file is read with config_get_lines() which does NOT process %include directives, but does process continuation lines.",
+    "impact": "Persistence mechanism for state injection. An attacker who can write to the state file once can inject data that persists across Tor restarts. The injected state could affect guard selection (via corrupted Guard entries), bandwidth history, or circuit build time statistics.",
+    "attack_path": [
+      "1. Attacker gains momentary write access to the Tor state file (e.g., data directory misconfiguration)",
+      "2. Attacker injects malicious Guard entries: 'Guard in <attacker_node_fingerprint> ...'",
+      "3. Tor loads the state file via or_state_load()",
+      "4. entry_guards_parse_state() processes the injected Guard entries",
+      "5. Tor preferentially routes through attacker-controlled guard nodes"
+    ],
+    "evidence": [
+      {
+        "file": "src/app/config/statefile.c",
+        "lines": "171-177",
+        "code": "static struct_member_t state_extra_var = {\n  .name = \"__extra\",\n  .type = CONFIG_TYPE_LINELIST,\n  .offset = offsetof(or_state_t, ExtraLines),\n};",
+        "note": "ExtraLines captures ALL unrecognized keys without validation or sanitization."
+      },
+      {
+        "file": "src/app/config/statefile.c",
+        "lines": "439-453",
+        "code": "new_state = or_state_new();\nif (contents) {\n  config_line_t *lines=NULL;\n  int assign_retval;\n  if (config_get_lines(contents, &lines, 0)<0)\n    goto done;\n  assign_retval = config_assign(get_state_mgr(), new_state, lines, 0, &errmsg);\n  ...\n}",
+        "note": "State file contents are parsed and assigned without integrity verification (no signature, no MAC)."
+      },
+      {
+        "file": "src/app/config/statefile.c",
+        "lines": "340-357",
+        "code": "static int or_state_set(or_state_t *new_state) {\n  ...\n  if (entry_guards_parse_state(global_state, 1, &err)<0) { ... }\n  if (bwhist_load_state(global_state, &err)<0) { ... }\n  if (circuit_build_times_parse_state(...) < 0) { ... }\n}",
+        "note": "Parsed state directly influences security-critical subsystems: guard selection, bandwidth history, and circuit build timing."
+      }
+    ],
+    "remediation": "Add integrity protection to the state file (e.g., HMAC using a key derived from the relay's identity key). Validate Guard entries against known consensus data before trusting them. Consider adding a state file format version check that rejects files with unknown/suspicious entries."
+  }
+]
