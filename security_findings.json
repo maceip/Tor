@@ -1,249 +1,296 @@
 [
   {
     "severity": "HIGH",
-    "location": "src/app/config/config.c:7513",
-    "title": "Integer truncation in init_cookie_authentication causes heap buffer overflow for large headers",
-    "description": "The function init_cookie_authentication() declares the combined length of the cookie file content as `char cookie_file_str_len = strlen(header) + cookie_len;`. The `char` type can only hold values -128 to 127 (signed) or 0 to 255 (unsigned). When the sum of `strlen(header)` and `cookie_len` exceeds the range of `char`, the value silently truncates, causing `tor_malloc(cookie_file_str_len)` to allocate a buffer smaller than needed. The subsequent `memcpy` calls then write `strlen(header) + cookie_len` bytes into this undersized buffer, producing a heap buffer overflow. With current callers (control port: header=\"\",cookie=32; ExtORPort: header=32bytes,cookie=32), the sum is 32 or 64, which fits in `char`. However, this is a latent vulnerability: any future caller (or modification to the header constant) that pushes the total above 127 (signed char platforms) or 255 (unsigned char) triggers exploitable heap corruption. The function's public API accepts arbitrary header strings, making this a dangerous interface contract violation.",
-    "impact": "Heap buffer overflow leading to potential arbitrary code execution. The attacker would need to influence the header length (e.g., via a new caller or a modified constant). Currently dormant but the function signature does not prevent misuse.",
+    "location": "src/feature/dirauth/dirvote.c:1346",
+    "title": "Integer Truncation in Bandwidth Weight Accumulation Allows Consensus Weight Manipulation",
+    "description": "In update_total_bandwidth_weights(), the bandwidth value from the routerstatus is assigned to a local variable declared as 'int default_bandwidth = rs->bandwidth_kb'. However, rs->bandwidth_kb is a uint32_t (defined in routerstatus_st.h:72) which can hold values up to 4,294,967,295. Assigning this to a signed 'int' (typically 32 bits) causes undefined behavior for values above INT_MAX (2,147,483,647). Values above INT_MAX will be implementation-defined (typically wrapping to negative), which are then added to the int64_t accumulators G, M, E, D, T. A single relay reporting bandwidth_kb of 2,500,000 (approximately 2.5 GB/s, which is within the plausible range for high-bandwidth relays) would be correctly represented as uint32_t but would overflow to a negative value when stored in the signed int. This negative value is then accumulated into the bandwidth weight pools, corrupting the consensus bandwidth weight calculations. This is exploitable because the bandwidth_kb in the consensus is the median of voters' measured/declared values, and a coordinated set of malicious authorities (or manipulation of bandwidth authority measurements) could push this value above INT_MAX.",
+    "impact": "Corrupted bandwidth weight calculations in the consensus can skew traffic distribution across the Tor network. Negative bandwidth contributions would reduce the totals G/M/E/D/T, potentially causing division-related anomalies in networkstatus_compute_bw_weights_v10() or making the weight verification checks in networkstatus_check_weights() fail, leading to no bandwidth weights being produced in the consensus. Without proper weights, clients would select relays with a less balanced distribution, potentially enabling traffic analysis attacks.",
     "attack_path": [
-      "1. A new feature or modification increases the cookie header string beyond 95 bytes (with 32-byte cookie)",
-      "2. strlen(header) + cookie_len overflows the `char` type, truncating to a small positive value",
-      "3. tor_malloc() allocates a small buffer",
-      "4. memcpy writes full header + cookie bytes into the undersized buffer",
-      "5. Heap metadata corruption enables arbitrary code execution"
+      "1. Attacker operates a bandwidth measurement authority or compromises/influences multiple bandwidth authority measurements",
+      "2. The measured_bw_kb for target relay(s) is pushed above INT_MAX (2,147,483,647 KB/s)",
+      "3. The median of measured values stored as uint32_t is above INT_MAX",
+      "4. In update_total_bandwidth_weights(), the uint32_t is assigned to 'int default_bandwidth', causing overflow to negative",
+      "5. The negative value is accumulated into G/M/E/D/T int64_t accumulators",
+      "6. networkstatus_compute_bw_weights_v10() receives corrupted totals",
+      "7. Resulting consensus has incorrect bandwidth weights or no weights at all"
     ],
     "evidence": [
       {
-        "file": "src/app/config/config.c",
-        "line": 7513,
-        "code": "char cookie_file_str_len = strlen(header) + cookie_len;",
-        "note": "cookie_file_str_len is `char` (8-bit) instead of `size_t` or `int`. strlen() returns size_t, cookie_len is int, sum is stored in char with silent truncation."
+        "file": "src/feature/dirauth/dirvote.c",
+        "line": "1346",
+        "content": "int default_bandwidth = rs->bandwidth_kb;",
+        "note": "rs->bandwidth_kb is uint32_t but assigned to signed int, causing truncation/UB for values > INT_MAX"
       },
       {
-        "file": "src/app/config/config.c",
-        "line": 7514,
-        "code": "char *cookie_file_str = tor_malloc(cookie_file_str_len);",
-        "note": "Allocation uses the truncated length. If truncated to a small value, the buffer is undersized."
+        "file": "src/feature/nodelist/routerstatus_st.h",
+        "line": "72",
+        "content": "uint32_t bandwidth_kb;",
+        "note": "bandwidth_kb is uint32_t, can hold up to ~4.3 billion"
       },
       {
-        "file": "src/app/config/config.c",
-        "lines": "7535-7536",
-        "code": "memcpy(cookie_file_str, header, strlen(header));\nmemcpy(cookie_file_str+strlen(header), *cookie_out, cookie_len);",
-        "note": "These memcpy calls write the full original lengths into the potentially undersized buffer."
-      },
-      {
-        "file": "src/app/config/config.c",
-        "line": 7558,
-        "code": "memwipe(cookie_file_str, 0, cookie_file_str_len);",
-        "note": "memwipe also uses the truncated length, so wiping is incomplete — residual cookie material may remain on heap."
-      },
-      {
-        "file": "src/feature/relay/ext_orport.c",
-        "lines": "100-102",
-        "code": "#define EXT_OR_PORT_AUTH_COOKIE_HEADER_LEN 32\n#define EXT_OR_PORT_AUTH_COOKIE_HEADER \"! Extended ORPort Auth Cookie !\\x0a\"",
-        "note": "Current caller: header=32 bytes + cookie=32 bytes = 64, fits in char. But only 63 bytes of headroom remain before overflow on signed-char platforms."
+        "file": "src/feature/dirauth/dirvote.c",
+        "line": "1395-1416",
+        "content": "*T += default_bandwidth;\nif (is_exit && is_guard) {\n  *D += default_bandwidth;\n  ...\n} else if (is_exit) {\n  *E += default_bandwidth;\n} else if (is_guard) {\n  *G += default_bandwidth;\n} else {\n  *M += default_bandwidth;\n}",
+        "note": "Truncated (potentially negative) default_bandwidth is accumulated into int64_t weight pools"
       }
     ],
-    "remediation": "Change the type of `cookie_file_str_len` from `char` to `size_t` (line 7513). Also use `size_t` for the `cookie_len` parameter type in the function signature."
+    "remediation": "Change 'int default_bandwidth' and 'int guardfraction_bandwidth' at lines 1346-1347 to uint32_t or int64_t to match the source type. Similarly update the guardfraction_bandwidth_t fields if needed."
+  },
+  {
+    "severity": "HIGH",
+    "location": "src/feature/dirauth/dirvote.c:3301-3330",
+    "title": "Vote Replacement Bypasses Shared Random Commit Processing Leading to SR Protocol Manipulation",
+    "description": "When a directory authority receives a vote that replaces an older one from the same authority (line 3301: v->vote->published < vote->published), the code replaces the vote body and vote object (lines 3304-3309) but does NOT call sr_handle_received_commits() for the new vote's SR commits. The sr_handle_received_commits() is only called at line 3329, which is after the SMARTLIST_FOREACH loop that checks for existing votes. When a vote replacement occurs, the function returns immediately at line 3318 ('return v'), skipping the sr_handle_received_commits() call entirely. However, the original vote's SR commits were already processed when it was first received. This means the SR protocol state retains the commits from the OLD vote, while the voting state now has the NEW vote (which may contain different SR commits). A compromised authority can exploit this by first sending a vote with a manipulated SR commit, then sending a replacement vote with a different or correct SR commit. The replacement vote is accepted for consensus building, but the old SR commit remains in the SR state.",
+    "impact": "This inconsistency between the SR protocol state and the voting state can be exploited to manipulate the shared random value (SRV) used by the Tor network. The SRV is critical for hidden service directory assignment and other security properties. A compromised authority could strategically choose which SR commit gets processed while having a different vote counted for consensus, potentially influencing the SRV outcome to predict or bias hidden service directory positions.",
+    "attack_path": [
+      "1. Compromised directory authority sends initial vote V1 with SR commit C1 (chosen to influence SRV)",
+      "2. sr_handle_received_commits() processes C1 and stores it in the SR state",
+      "3. Authority sends replacement vote V2 (with later published timestamp) containing different SR commit C2",
+      "4. V2 replaces V1 in pending_vote_list (line 3309: v->vote = vote)",
+      "5. Function returns at line 3318, SKIPPING sr_handle_received_commits() for V2",
+      "6. SR state still contains C1 from the old vote, but consensus is built from V2",
+      "7. Attacker has decoupled the SR commit used from the vote counted in consensus"
+    ],
+    "evidence": [
+      {
+        "file": "src/feature/dirauth/dirvote.c",
+        "line": "3301-3318",
+        "content": "} else if (v->vote->published < vote->published) {\n  log_notice(LD_DIR, \"Replacing an older pending vote from this \"\n             \"directory (%s)\", vi->address);\n  cached_dir_decref(v->vote_body);\n  networkstatus_vote_free(v->vote);\n  v->vote_body = new_cached_dir(...);\n  v->vote = vote;\n  ...\n  return v;",
+        "note": "Vote is replaced, but function returns without calling sr_handle_received_commits() for the new vote"
+      },
+      {
+        "file": "src/feature/dirauth/dirvote.c",
+        "line": "3328-3330",
+        "content": "/* This a valid vote, update our shared random state. */\nsr_handle_received_commits(vote->sr_info.commits,\n                           vote->cert->identity_key);",
+        "note": "SR commit processing only happens here, AFTER the vote replacement loop that returns early"
+      }
+    ],
+    "remediation": "Call sr_handle_received_commits() for the replacement vote before returning from the vote replacement branch. Additionally, consider whether the old SR commits should be revoked from the state when a vote is replaced. Add at line 3309 (after v->vote = vote): sr_handle_received_commits(vote->sr_info.commits, vote->cert->identity_key)."
   },
   {
     "severity": "MEDIUM",
-    "location": "src/lib/process/pidfile.c:35",
-    "title": "PID file write via fopen() follows symlinks, enabling local file overwrite",
-    "description": "The write_pidfile() function uses fopen(filename, \"w\") to create the PID file. On Unix systems, fopen() follows symbolic links. If a local attacker creates a symlink at the PID file path pointing to a target file (e.g., /etc/crontab, another user's file), Tor will truncate and overwrite that file with its PID number. The PID file path is configurable via the `PidFile` torrc option, but defaults to a path in the data directory. The data directory permissions are checked, but the PID file itself could be outside the data directory or in a directory with lax permissions. Additionally, there is a TOCTOU race: Tor does not check whether the PID file path is a symlink before writing.",
-    "impact": "Local privilege escalation or denial of service. An attacker with write access to the directory containing the PID file can cause Tor (typically running as a dedicated user) to overwrite arbitrary files with a PID string. This can corrupt system configuration files or other users' data.",
+    "location": "src/feature/dirauth/voteflags.c:67-74",
+    "title": "Integer Overflow in real_uptime() Allows Relay Uptime Manipulation for Flag Acquisition",
+    "description": "The real_uptime() function computes a relay's actual uptime by adding the relay's self-reported uptime to the time elapsed since the descriptor was published: 'return router->uptime + (now - router->cache_info.published_on)'. Both operands are of type long/time_t, and the result is returned as long. A malicious relay can set its self-reported uptime to a very large value approaching LONG_MAX. When added to (now - published_on), this can overflow. At line 95, the result is cast to unsigned for comparison: '(unsigned)uptime < stable_uptime'. If the long value overflows to negative, the (unsigned) cast wraps it to a very large value, which will always exceed stable_uptime, causing the relay to pass the stability check. At line 272 in dirserv_compute_performance_thresholds(), the result is cast to uint32_t, causing similar wrapping behavior that can poison the threshold computation for ALL relays.",
+    "impact": "A malicious relay can claim an artificially high uptime in its descriptor, causing directory authorities to grant it the Stable and potentially Guard flags even if the relay just joined the network. This accelerates Sybil attacks by allowing attacker relays to quickly obtain privileged positions in path selection.",
     "attack_path": [
-      "1. Attacker identifies Tor's PidFile path (from torrc or default)",
-      "2. Attacker creates a symlink: ln -s /etc/crontab /var/run/tor/tor.pid",
-      "3. Tor starts and calls write_pidfile()",
-      "4. fopen() follows the symlink and truncates /etc/crontab",
-      "5. fprintf() writes PID number to the target file, corrupting it"
+      "1. Attacker creates a new relay and sets its self-reported uptime to near LONG_MAX in the descriptor",
+      "2. Directory authority receives the descriptor and calls real_uptime()",
+      "3. real_uptime() adds the large uptime to (now - published_on), potentially overflowing the long result",
+      "4. The overflowed value is cast to (unsigned) at line 95 or (uint32_t) at line 272",
+      "5. A negative overflow wraps to a very large unsigned value that exceeds any stable_uptime threshold",
+      "6. The relay gets the Stable flag, and potentially the Guard flag"
     ],
     "evidence": [
       {
-        "file": "src/lib/process/pidfile.c",
-        "lines": "31-51",
-        "code": "int write_pidfile(const char *filename) {\n  FILE *pidfile;\n  if ((pidfile = fopen(filename, \"w\")) == NULL) {\n    ...\n  } else {\n    int pid = (int)getpid();\n    int rv = 0;\n    if (fprintf(pidfile, \"%d\\n\", pid) < 0) rv = -1;\n    if (fclose(pidfile) < 0) rv = -1;\n    return rv;\n  }\n}",
-        "note": "Uses fopen() which follows symlinks. No O_NOFOLLOW, no lstat() check, no use of open()+fdopen() with O_NOFOLLOW."
+        "file": "src/feature/dirauth/voteflags.c",
+        "line": "67-74",
+        "content": "static inline long\nreal_uptime(const routerinfo_t *router, time_t now)\n{\n  if (now < router->cache_info.published_on)\n    return router->uptime;\n  else\n    return router->uptime + (now - router->cache_info.published_on);\n}",
+        "note": "No overflow check on the addition. router->uptime comes from the relay's descriptor and is attacker-controlled."
       },
       {
-        "file": "src/app/config/config.c",
-        "lines": "2243-2248",
-        "code": "if (options->PidFile && !sandbox_is_active()) {\n  if (write_pidfile(options->PidFile) < 0) {\n    log_err(LD_CONFIG, \"Unable to write PIDFile %s\", escaped(options->PidFile));\n    return -1;\n  }\n}",
-        "note": "PidFile path is user-configurable. No symlink validation before write."
+        "file": "src/feature/dirauth/voteflags.c",
+        "line": "94-97",
+        "content": "long uptime = real_uptime(router, now);\nif ((unsigned)uptime < stable_uptime &&\n    uptime < dirauth_get_options()->AuthDirVoteStableGuaranteeMinUptime)\n  return 1;",
+        "note": "A negative overflowed value cast to unsigned becomes very large, always passing the stable check."
       },
       {
-        "file": "src/app/main/shutdown.c",
-        "line": 67,
-        "code": "tor_remove_file(options->PidFile);",
-        "note": "On shutdown, the PID file is removed. If it's a symlink, this removes the symlink itself (not the target), but the target was already corrupted by the write."
+        "file": "src/feature/dirauth/voteflags.c",
+        "line": "272",
+        "content": "uptimes[n_active] = (uint32_t)real_uptime(ri, now);",
+        "note": "Negative values wrapping to large uint32_t affect threshold computation for all relays."
       }
     ],
-    "remediation": "Use open() with O_NOFOLLOW|O_WRONLY|O_CREAT|O_TRUNC and fdopen() instead of fopen(). Alternatively, use lstat() to verify the path is not a symlink before opening."
+    "remediation": "Add overflow checking in real_uptime(). Clamp the result to a reasonable maximum (e.g., ROUTER_MAX_AGE_TO_PUBLISH or a sane limit like 1 year). Also validate that the self-reported uptime in relay descriptors does not exceed a sane maximum value during descriptor acceptance."
   },
   {
     "severity": "MEDIUM",
-    "location": "src/feature/keymgt/loadkey.c:54-108",
-    "title": "TOCTOU race condition in RSA key file loading allows key substitution",
-    "description": "The function init_key_from_file() uses file_status(fname) to check whether a key file exists and what type it is, then separately calls crypto_pk_read_private_key_from_filename() or crypto_pk_write_private_key_to_filename() to read or write the key. Between the check and the use, a local attacker with filesystem access could swap the file (e.g., replace it with a symlink to a different key, or delete and recreate it). On the write path (FN_NOENT case), an attacker could create a symlink at the key path between the file_status check and the write, causing Tor to write the private key to an attacker-controlled location. On the read path (FN_FILE case), the attacker could swap in a weak or known key after the status check.",
-    "impact": "Private key disclosure (if written to attacker-controlled location via symlink), or use of attacker-controlled keys (if key file swapped before read). Requires local filesystem access to the key directory.",
+    "location": "src/feature/dirparse/ns_parse.c:393-396",
+    "title": "Missing Port Validation Error Check in Consensus Router Status Parsing",
+    "description": "When parsing router status entries from consensus documents, the OR port and Dir port are parsed using tor_parse_long() at lines 393-396, but the 'ok' parameter is passed as NULL for both calls. This means parsing failures (non-numeric input, out-of-range values) are silently ignored, and the resulting port value will be 0 (the default for failed tor_parse_long). While the range check (0-65535) in tor_parse_long prevents extremely invalid values, passing NULL for ok means there is no way to detect partial parsing failures. For example, a value like '1234abc' would parse as 1234 without error, and an empty string would parse as 0. A port of 0 for ipv4_orport means the relay appears to have no reachable OR port, yet it would still be listed in the consensus. The same NULL-ok pattern is used for dirport. This matters for untrusted consensus documents fetched from directory mirrors: a malicious mirror could modify port values in the consensus to route client connections to attacker-controlled ports, though signatures would normally prevent this. However, the port value 0 being silently accepted (without error check) could cause clients to attempt connections to port 0 for relays whose port string was corrupted.",
+    "impact": "A malformed or intentionally corrupted consensus document (from a MITM position before signature verification, or via a bug in signature verification) could cause clients to connect to incorrect ports. Port 0 being silently accepted means a router entry with a corrupted OR port would be listed in the client's view of the network but be unreachable, effectively causing a denial of service for that relay from the client's perspective.",
     "attack_path": [
-      "1. Attacker monitors for Tor startup or key generation",
-      "2. Between file_status(fname) returning FN_NOENT and crypto_pk_write_private_key_to_filename()",
-      "3. Attacker creates symlink: ln -s /tmp/attacker_readable /var/lib/tor/keys/secret_id_key",
-      "4. Tor writes the freshly generated private key to the attacker's file",
-      "5. Attacker reads the private key and can impersonate the relay"
+      "1. A malicious directory mirror serves a consensus with modified port values for router entries",
+      "2. Client parses the consensus using routerstatus_parse_entry_from_string()",
+      "3. tor_parse_long() at lines 393-396 is called with NULL for the ok parameter",
+      "4. Invalid port values (empty, non-numeric) silently return 0 instead of triggering an error",
+      "5. Router status entries with port 0 are accepted into the client's view of the network",
+      "6. Client attempts to connect to port 0 for these relays, failing silently"
     ],
     "evidence": [
       {
-        "file": "src/feature/keymgt/loadkey.c",
-        "lines": "54-98",
-        "code": "switch (file_status(fname)) {\n  case FN_DIR:\n  case FN_ERROR:\n    ...\n  case FN_NOENT:\n  case FN_EMPTY:\n    if (generate) {\n      ...\n      if (crypto_pk_write_private_key_to_filename(prkey, fname)) { ... }\n    }\n    ...\n  case FN_FILE:\n    if (crypto_pk_read_private_key_from_filename(prkey, fname)) { ... }\n}",
-        "note": "file_status() and the file operation are not atomic. No symlink checks, no O_NOFOLLOW."
-      },
-      {
-        "file": "src/feature/keymgt/loadkey.c",
-        "lines": "312-314",
-        "code": "if (strcmp(fname, encrypted_fname))\n  unlink(fname);",
-        "note": "In write_secret_key(), unlink() follows symlinks partially — it removes the symlink itself, but if an attacker races to replace the file with a symlink, the unlink could remove the wrong entity."
-      },
-      {
-        "file": "src/lib/fs/files.h",
-        "lines": "70-72",
-        "code": "#define OPEN_FLAGS_REPLACE (O_WRONLY|O_CREAT|O_TRUNC)\n#define OPEN_FLAGS_APPEND (O_WRONLY|O_CREAT|O_APPEND)\n#define OPEN_FLAGS_DONT_REPLACE (O_CREAT|O_EXCL|O_APPEND|O_WRONLY)",
-        "note": "None of the standard file writing flags include O_NOFOLLOW, so all file writes throughout Tor follow symlinks."
+        "file": "src/feature/dirparse/ns_parse.c",
+        "line": "393-396",
+        "content": "rs->ipv4_orport = (uint16_t) tor_parse_long(tok->args[6+offset],\n                                            10,0,65535,NULL,NULL);\nrs->ipv4_dirport = (uint16_t) tor_parse_long(tok->args[7+offset],\n                                             10,0,65535,NULL,NULL);",
+        "note": "Both calls pass NULL for the 'ok' parameter, silently accepting parse failures and defaulting to 0."
       }
     ],
-    "remediation": "Use O_NOFOLLOW in open flags when writing key files. Combine the existence check and open into a single atomic operation using open() with appropriate flags (O_CREAT|O_EXCL for new files). Verify the key directory has restrictive permissions (0700) and is not a symlink."
+    "remediation": "Pass a non-NULL 'ok' pointer to tor_parse_long() for both port parsing calls, and check the result. If parsing fails, log a warning and goto err to reject the malformed router status entry. Additionally, consider rejecting entries with ipv4_orport == 0 since a relay with no OR port is not useful."
+  },
+  {
+    "severity": "HIGH",
+    "location": "src/lib/net/address.c:264-298",
+    "title": "Incomplete IPv4-Mapped IPv6 Address Check in tor_addr_is_internal() Allows Policy Bypass",
+    "description": "The tor_addr_is_internal_() function checks if an IPv6 address is IPv4-mapped (::ffff:0:0/96) using tor_addr_is_v4() at line 267. When an address IS IPv4-mapped, it extracts the embedded IPv4 address and checks it against RFC1918/reserved ranges (lines 303-310). However, the function does NOT check for other IPv6 address types that embed or tunnel IPv4 addresses: (1) IPv4-compatible addresses (::x.x.x.x, deprecated but still parseable), where a32[0]==0, a32[1]==0, a32[2]==0 but a32[3] contains an IPv4 address - these are NOT caught by tor_addr_is_v4() which requires a32[2]==0x0000ffff; (2) Teredo addresses (2001:0000::/32) which embed an obfuscated IPv4 address in the last 32 bits; (3) 6to4 addresses (2002::/16) which embed an IPv4 address in bits 16-47. For the IPv4-compatible case, the address ::10.0.0.1 would have a32[2]==0 (not 0x0000ffff), so tor_addr_is_v4() returns false, and the function falls through to the IPv6 checks at lines 289-296 which only check for fc00/7, fe80/10, fec0/10, and ::/127. Since ::10.0.0.1 doesn't match any of these patterns, tor_addr_is_internal_() returns 0 (not internal), even though the embedded IPv4 address 10.0.0.1 IS internal.",
+    "impact": "A relay could publish a descriptor with an IPv4-compatible IPv6 address embedding a private/internal IPv4 address (e.g., ::10.0.0.1 or ::192.168.1.1) and bypass the dirserv_router_has_valid_address() check in process_descs.c (line 556-561). This allows a relay with an internal address to be accepted into the consensus. In the broader Tor context, exit policies checking tor_addr_is_internal() could also be bypassed, allowing connections to internal networks via IPv6 addresses that embed RFC1918 IPv4 addresses. While direct exploitation is limited by whether actual IPv6 stacks route these deprecated address types, the policy inconsistency is a defense gap.",
+    "attack_path": [
+      "1. Attacker creates relay descriptor with IPv6 address ::10.0.0.1 (IPv4-compatible format)",
+      "2. Directory authority calls dirserv_router_has_valid_address() which calls tor_addr_is_internal()",
+      "3. tor_addr_is_internal_() processes the AF_INET6 address at line 266",
+      "4. tor_addr_is_v4() returns false because a32[2] is 0, not 0x0000ffff",
+      "5. Flow falls through to IPv6-specific checks at lines 289-296",
+      "6. ::10.0.0.1 does not match fc00/7, fe80/10, fec0/10, or ::/127",
+      "7. Function returns 0 (not internal) despite containing private IPv4 address",
+      "8. Relay with internal-embedding address is accepted into consensus"
+    ],
+    "evidence": [
+      {
+        "file": "src/lib/net/address.c",
+        "line": "264-298",
+        "content": "if (v_family == AF_INET6) {\n    if (tor_addr_is_v4(addr)) { /* v4-mapped */\n      ...\n      iph4 = ntohl(addr32[3]);\n    }\n  }\n  if (v_family == AF_INET6) {\n    ...\n    if (((iph6[0] & 0xfe000000) == 0xfc000000) || /* fc00/7 */\n        ((iph6[0] & 0xffc00000) == 0xfe800000) || /* fe80/10 */\n        ((iph6[0] & 0xffc00000) == 0xfec00000))   /* fec0/10 */\n      return 1;\n    if (!iph6[0] && !iph6[1] && !iph6[2] &&\n        ((iph6[3] & 0xfffffffe) == 0x00000000))  /* ::/127 */\n      return 1;\n    return 0;",
+        "note": "IPv4-compatible addresses (::x.x.x.x where a32[2]!=0xffff) fall through to IPv6 checks which don't detect embedded private IPv4"
+      },
+      {
+        "file": "src/lib/net/address.c",
+        "line": "750-761",
+        "content": "int\ntor_addr_is_v4(const tor_addr_t *addr)\n{\n  ...\n  if (tor_addr_family(addr) == AF_INET6) {\n    uint32_t *a32 = tor_addr_to_in6_addr32(addr);\n    if (a32[0] == 0 && a32[1] == 0 && ntohl(a32[2]) == 0x0000ffffu)\n      return 1;\n  }\n  return 0;\n}",
+        "note": "Only checks for IPv4-mapped (::ffff:x.x.x.x), not IPv4-compatible (::x.x.x.x), Teredo (2001::/32), or 6to4 (2002::/16)"
+      },
+      {
+        "file": "src/feature/dirauth/process_descs.c",
+        "line": "554-561",
+        "content": "if (!tor_addr_is_null(&ri->ipv6_addr) &&\n    tor_addr_is_internal(&ri->ipv6_addr, 0)) {\n  log_info(LD_DIRSERV,\n           \"Router %s published internal IPv6 address. Refusing.\",\n           router_describe(ri));\n  return -1;\n}",
+        "note": "This check relies on tor_addr_is_internal() which misses IPv4-compatible addresses with embedded internal IPv4"
+      }
+    ],
+    "remediation": "Extend tor_addr_is_internal_() to handle IPv4-compatible addresses (::0:0:x.x.x.x where a32[0-2] are zero but a32[3] is nonzero and not ::1). Also consider checking Teredo (2001:0000::/32) and 6to4 (2002::/16) addresses by extracting the embedded IPv4 address and running the IPv4 internal checks against it. Add to the IPv6 section: check for !iph6[0] && !iph6[1] && !iph6[2] && iph6[3] > 1, then extract iph6[3] as IPv4 and apply IPv4 internal checks."
   },
   {
     "severity": "MEDIUM",
-    "location": "src/lib/evloop/token_bucket.c:88-94",
-    "title": "Integer overflow in token bucket refill when bucket is deeply negative",
-    "description": "In token_bucket_raw_refill_steps(), the computation `cfg->rate * elapsed` uses uint32_t arithmetic for both operands. When the bucket value is deeply negative (int32_t), the gap calculation `((size_t)cfg->burst) - ((size_t)bucket->bucket)` produces a very large size_t value (because casting a negative int32_t to size_t yields a huge number on 64-bit platforms). This causes the guard check `elapsed > gap / cfg->rate` to almost always be false (since gap is enormous), so the else branch executes `bucket->bucket += cfg->rate * elapsed`. If rate * elapsed overflows uint32_t, the addition adds a wrong (wrapped) value to the bucket, causing the bucket to refill incorrectly. The bucket allows going negative via token_bucket_raw_dec(), so deeply negative values are reachable during heavy traffic bursts.",
-    "impact": "Rate limiting malfunction. The token bucket may either under-fill (allowing less traffic than configured, causing denial of service to legitimate connections) or over-fill (allowing more traffic than configured, bypassing rate limits). The severity depends on the specific rate and elapsed values.",
+    "location": "src/core/or/circuitpadding.c:1399-1409",
+    "title": "Global Padding Counter Overflow Enables Padding Rate Limit Bypass",
+    "description": "The global padding rate limiting in circpad_machine_reached_padding_limit() uses two uint64_t counters: circpad_global_padding_sent and circpad_global_nonpadding_sent (lines 102-103). The padding counter is incremented at line 1037 with no overflow check. While uint64_t overflow is extremely difficult to reach through normal operation, the more immediate concern is the rate limiting logic itself: at line 1401-1402, total_cells is computed as 'circpad_global_padding_sent + circpad_global_nonpadding_sent'. The percent check at line 1405 computes '(100*circpad_global_padding_sent) / total_cells'. For uint64_t values, 100*circpad_global_padding_sent can overflow if circpad_global_padding_sent exceeds UINT64_MAX/100 (approximately 1.8 * 10^17). More practically, these counters accumulate over the entire lifetime of the Tor process and are never reset. Unlike the per-circuit counters (uint16_t mi->padding_sent and mi->nonpadding_sent at lines 1031-1034) which are halved when reaching UINT16_MAX, the global counters have no such scaling mechanism. Over a very long-running relay process, these counters will grow unboundedly. Additionally, the per-circuit check at line 1390 casts mi->padding_sent to uint32_t for the multiplication '100*(uint32_t)mi->padding_sent', but mi->padding_sent is uint16_t (max 65535), so 100*65535 = 6,553,500 which fits in uint32_t. The real risk is that total_cells at line 1387 is computed as a uint32_t from two uint16_t values, and if both are near UINT16_MAX/2 (after scaling), total_cells could approach UINT32_MAX, making the division approach 0.",
+    "impact": "A long-running relay process could accumulate global padding counters to the point where the multiplication 100*circpad_global_padding_sent overflows uint64_t, wrapping to a small value that would be less than circpad_global_max_padding_percent, effectively disabling the global padding rate limit. More practically, the unbounded growth means the ratio becomes increasingly dominated by historical traffic, making the rate limit ineffective at catching recent bursts of padding abuse. An attacker sending padding cells to a relay can exhaust the relay's resources (CPU, bandwidth) without being rate-limited.",
     "attack_path": [
-      "1. Heavy traffic burst causes bucket to go deeply negative via token_bucket_raw_dec()",
-      "2. A large time interval elapses (e.g., due to system suspend/resume or clock adjustment)",
-      "3. token_bucket_raw_refill_steps() is called with large elapsed value",
-      "4. gap = (size_t)burst - (size_t)negative_bucket = huge value due to unsigned arithmetic",
-      "5. Guard check `elapsed > gap/rate` fails because gap is enormous",
-      "6. `rate * elapsed` overflows uint32_t, wrapping to incorrect value",
-      "7. Bucket gets wrong refill amount, disrupting rate limiting"
+      "1. Attacker identifies a long-running Tor relay with large accumulated global padding/nonpadding counters",
+      "2. Attacker builds multiple circuits through the target relay",
+      "3. Attacker sends PADDING_NEGOTIATE cells to start padding machines on each circuit",
+      "4. The per-circuit rate limits may trigger, but the global rate limit is ineffective due to large historical denominator",
+      "5. By creating many circuits, each with its own per-circuit counters, the attacker can generate significant aggregate padding traffic",
+      "6. The relay spends CPU and bandwidth generating and sending padding cells"
     ],
     "evidence": [
       {
-        "file": "src/lib/evloop/token_bucket.c",
-        "lines": "88-94",
-        "code": "const size_t gap = ((size_t)cfg->burst) - ((size_t)bucket->bucket);\nif (elapsed > gap / cfg->rate) {\n  bucket->bucket = cfg->burst;\n} else {\n  bucket->bucket += cfg->rate * elapsed;\n}",
-        "note": "When bucket->bucket is negative (e.g., -1000), (size_t)(-1000) is ~18 quintillion on 64-bit. gap becomes enormous, the guard never triggers, and rate*elapsed may overflow uint32_t."
+        "file": "src/core/or/circuitpadding.c",
+        "line": "102-103",
+        "content": "static uint64_t circpad_global_padding_sent;\nstatic uint64_t circpad_global_nonpadding_sent;",
+        "note": "Global counters with no reset or scaling mechanism, unlike per-circuit counters"
       },
       {
-        "file": "src/lib/evloop/token_bucket.h",
-        "lines": "22-28",
-        "code": "typedef struct token_bucket_cfg_t {\n  uint32_t rate;\n  int32_t burst;\n} token_bucket_cfg_t;\ntypedef struct token_bucket_raw_t {\n  int32_t bucket;\n} token_bucket_raw_t;",
-        "note": "rate is uint32_t, bucket is int32_t. Mixing signed/unsigned types in the refill computation."
+        "file": "src/core/or/circuitpadding.c",
+        "line": "1037",
+        "content": "circpad_global_padding_sent++;",
+        "note": "Incremented without overflow check or periodic scaling"
       },
       {
-        "file": "src/lib/evloop/token_bucket.c",
-        "lines": "103-111",
-        "code": "int token_bucket_raw_dec(token_bucket_raw_t *bucket, ssize_t n) {\n  if (BUG(n < 0)) return 0;\n  const int becomes_empty = bucket->bucket > 0 && n >= bucket->bucket;\n  bucket->bucket -= n;\n  return becomes_empty;\n}",
-        "note": "Decrement can make bucket arbitrarily negative, setting up the conditions for the overflow."
+        "file": "src/core/or/circuitpadding.c",
+        "line": "1031-1035",
+        "content": "mi->padding_sent++;\nif (mi->padding_sent == UINT16_MAX) {\n  mi->padding_sent /= 2;\n  mi->nonpadding_sent /= 2;\n}",
+        "note": "Per-circuit counters ARE scaled at UINT16_MAX, but global counters have no equivalent mechanism"
+      },
+      {
+        "file": "src/core/or/circuitpadding.c",
+        "line": "1399-1409",
+        "content": "if (circpad_global_max_padding_percent &&\n    circpad_global_padding_sent >= circpad_global_allowed_cells) {\n  uint64_t total_cells = circpad_global_padding_sent +\n            circpad_global_nonpadding_sent;\n  if ((100*circpad_global_padding_sent) / total_cells >\n      circpad_global_max_padding_percent) {\n    return 1;\n  }\n}",
+        "note": "100*circpad_global_padding_sent can overflow uint64_t; no scaling of accumulated counters"
       }
     ],
-    "remediation": "When bucket is negative, compute the gap as `(int64_t)cfg->burst - (int64_t)bucket->bucket` using a signed 64-bit type to avoid the unsigned wraparound. Alternatively, if bucket is negative and elapsed*rate would exceed the gap to burst, simply set bucket = burst. Perform the multiplication in 64-bit to prevent overflow: `bucket->bucket += (int32_t)MIN((int64_t)cfg->rate * elapsed, (int64_t)cfg->burst - bucket->bucket);`"
+    "remediation": "Add a scaling mechanism for global padding counters similar to the per-circuit one. When either counter exceeds a threshold (e.g., UINT32_MAX or a configurable limit), divide both by 2. This ensures the rate limiting remains sensitive to recent traffic patterns. Also consider using a sliding window or exponential decay for these counters rather than lifetime accumulation."
   },
   {
     "severity": "MEDIUM",
-    "location": "src/lib/encoding/confline.c:386-400",
-    "title": "Configuration line continuation parsing allows comment injection to hide malicious directives",
-    "description": "The torrc parser handles line continuations (backslash-newline) in a way that interacts unexpectedly with comment handling. When a continuation line is active (backslash-newline was seen), the parser allows '#' characters within the continued value, treating text from '#' to the next newline as a comment that is stripped out. This means an attacker who can append to a torrc file (e.g., via a shared include directory, or via a log injection that gets incorporated into SAVECONF) can craft a value that contains a '#' followed by a newline and a new directive, which gets silently folded into the previous option's value (with the '#' section removed). The continuation comment-stripping also processes these comments AFTER the initial parsing, in a second pass over the value string, creating a discrepancy between what the initial parse sees and what the final value contains.",
-    "impact": "Configuration injection through include files or shared configuration. An attacker who can influence an included configuration file could craft values that, after comment stripping in continuation mode, produce different effective configuration than what a human reader would expect from the file contents.",
+    "location": "src/feature/client/entrynodes.c:1093-1116",
+    "title": "Bloom Filter False Positives in Guard Selection Can Exclude Legitimate Guards",
+    "description": "The get_eligible_guards() function uses a Bloom filter (digestset_t) at line 1095 to efficiently filter out already-sampled guards when building the list of eligible guards for sampling. The Bloom filter is initialized with the current sample size: 'digestset_new(n_sampled)'. When n_sampled is small (which it is initially, and for clients with few sampled guards), the Bloom filter is small and has a high false positive rate. At line 1113, digestset_probably_contains() is used to skip nodes already in the sample, but false positives cause nodes that are NOT in the sample to be excluded from the eligible list. This means a client will not consider certain valid guards as eligible for sampling, reducing the effective guard pool. An adversary who knows the client's sampled guards (or can observe them) can calculate which other guards would be false-positive-excluded by the Bloom filter, effectively predicting which guards the client will NOT consider. Since the eligible_guards list feeds into select_and_add_guard_item_for_sample() (line 1143) which selects by bandwidth weight, excluding specific guards changes the probability distribution of which guard the client will select.",
+    "impact": "The false positive rate of a small Bloom filter can exclude a non-trivial percentage of legitimate guard candidates. For a sample of n guards, a Bloom filter with default parameters may have a false positive rate of 1-5% even for moderate n. This reduces the anonymity set of guards a client can select, making it more predictable which guard a client will choose. An adversary running guards can estimate their increased selection probability due to competitor exclusion via Bloom filter false positives. Over many clients, this skews the guard distribution toward the adversary's guards.",
     "attack_path": [
-      "1. Attacker gains write access to a file in a %include directory",
-      "2. Attacker writes: SocksPort 9050 \\\n# comment hiding \\n0.0.0.0:9050",
-      "3. The continuation parser processes the backslash-newlines and strips # comments",
-      "4. The effective value becomes 'SocksPort 9050 0.0.0.0:9050' (binding to all interfaces)",
-      "5. A human reviewer sees only the comment and doesn't notice the hidden binding"
+      "1. Client has small guard sample (n_sampled is small, e.g., 3-20)",
+      "2. get_eligible_guards() creates a small Bloom filter: digestset_new(n_sampled)",
+      "3. Small Bloom filter has high false positive rate",
+      "4. digestset_probably_contains() at line 1113 falsely marks some un-sampled nodes as already sampled",
+      "5. These false-positive nodes are excluded from eligible_guards",
+      "6. Client's guard selection pool is reduced, biasing selection toward attacker's guards",
+      "7. Attacker's guards have higher probability of being selected due to reduced competition"
     ],
     "evidence": [
       {
-        "file": "src/lib/encoding/confline.c",
-        "lines": "386-400",
-        "code": "while (*line && *line != '\\n' && (*line != '#' || continuation)) {\n  if (*line == '\\\\' && line[1] == '\\n') {\n    continuation = 1;\n    line += 2;\n  } else if (*line == '#') {\n    do { ++line; } while (*line && *line != '\\n');\n    if (*line == '\\n') ++line;\n  } else {\n    ++line;\n  }\n}",
-        "note": "When continuation=1, '#' does not terminate parsing — instead the comment is consumed and the parser continues on the next line. This means text after a '#' on a continuation line is stripped, but parsing continues past it."
+        "file": "src/feature/client/entrynodes.c",
+        "line": "1094-1095",
+        "content": "const int n_sampled = smartlist_len(gs->sampled_entry_guards);\ndigestset_t *sampled_guard_ids = digestset_new(n_sampled);",
+        "note": "Bloom filter size is based on n_sampled; small n_sampled creates a filter with high false positive rate"
       },
       {
-        "file": "src/lib/encoding/confline.c",
-        "lines": "415-432",
-        "code": "if (continuation) {\n  char *v_out, *v_in;\n  v_out = v_in = *value_out;\n  while (*v_in) {\n    if (*v_in == '#') {\n      do { ++v_in; } while (*v_in && *v_in != '\\n');\n      if (*v_in == '\\n') ++v_in;\n    } else if (v_in[0] == '\\\\' && v_in[1] == '\\n') {\n      v_in += 2;\n    } else {\n      *v_out++ = *v_in++;\n    }\n  }\n  *v_out = '\\0';\n}",
-        "note": "Second-pass comment stripping in the value. Comments embedded via continuation lines are removed, potentially concatenating segments that appear separated by comments."
+        "file": "src/feature/client/entrynodes.c",
+        "line": "1113-1114",
+        "content": "if (digestset_probably_contains(sampled_guard_ids, node->identity))\n  continue;",
+        "note": "False positives cause legitimate guard candidates to be skipped"
       }
     ],
-    "remediation": "Document the continuation+comment interaction clearly. Consider disallowing '#' within continuation lines, or at minimum ensuring that the parser's behavior matches what a human reader would expect. The %include mechanism should validate that included paths are within expected directories."
+    "remediation": "Use an exact lookup (e.g., a digestmap_t or direct smartlist search for small samples) instead of a Bloom filter when n_sampled is small. Alternatively, set a minimum size for the Bloom filter (e.g., digestset_new(MAX(n_sampled, 1024))) to ensure acceptable false positive rates regardless of sample size."
   },
   {
     "severity": "MEDIUM",
-    "location": "src/lib/compress/compress_buf.c:30-83",
-    "title": "Streaming decompression via buf_add_compress lacks independent output size limit",
-    "description": "The buf_add_compress() function used for streaming compression/decompression into network buffers has no independent check on the total output size. While the underlying compression backends (zlib, lzma, zstd) have compression bomb detection via tor_compress_is_compression_bomb(), the buf_add_compress function itself does not enforce any output size limit. It relies entirely on the backend bomb detection, which uses a ratio-based check that only triggers after CHECK_FOR_COMPRESSION_BOMB_AFTER (5 MB) of output. This means an attacker can craft compressed data that decompresses to just under the bomb detection threshold multiplied across multiple streaming calls, potentially consuming significant memory. The function is called from connection_write_to_buf_impl_ for directory responses, which handles network data from other Tor nodes.",
-    "impact": "Memory exhaustion denial of service. An attacker can craft compressed directory data that produces up to 5 MB * MAX_UNCOMPRESSION_FACTOR (25) = 125 MB of output per stream before bomb detection triggers. Multiple concurrent connections could amplify this significantly.",
+    "location": "src/feature/dirauth/dirvote.c:987-988",
+    "title": "Consensus Network Parameter Acceptance With Insufficient Authority Agreement",
+    "description": "In dirvote_compute_params(), consensus network parameters are accepted if EITHER condition is met: 'i > total_authorities/2 || i >= MIN_VOTES_FOR_PARAM' (lines 987-988). MIN_VOTES_FOR_PARAM is defined as 3 (line 919). This means that if 3 or more authorities (out of the current 9) vote for a parameter, it will be included in the consensus even if 3 < total_authorities/2 (which is 4 for 9 authorities). The OR logic means the MIN_VOTES_FOR_PARAM=3 check always dominates when total_authorities >= 7 (since 3 >= 3 but 3 <= total_authorities/2). This allows a minority of authorities (just 3 out of 9) to inject consensus parameters. If an attacker compromises 3 authorities, they can set arbitrary network parameters by having all 3 vote for the same parameter value. The median of these 3 values would be the attacker's chosen value. Network parameters control critical behaviors: circuit build timeout, guard lifetime, padding settings, and more.",
+    "impact": "Three compromised directory authorities (out of 9) can inject arbitrary consensus network parameters. These parameters control security-critical values such as: circpad_padding_disabled (disable circuit padding), guard_lifetime_days (affect guard rotation), CircuitBuildTimeout, and many others. An attacker could disable padding (enabling traffic analysis), shorten guard lifetimes (forcing guard rotation for deanonymization), or manipulate other parameters to degrade network security.",
     "attack_path": [
-      "1. Malicious directory server or relay sends compressed response data",
-      "2. Client processes the response through buf_add_compress() in streaming mode",
-      "3. buf_add_compress() keeps allocating new buffer chunks without an absolute size limit",
-      "4. Each streaming call produces output below the per-call bomb threshold",
-      "5. Total memory consumption grows until bomb detection fires or OOM occurs"
+      "1. Attacker compromises 3 out of 9 directory authorities",
+      "2. All 3 authorities include a malicious parameter in their votes, e.g., 'circpad_padding_disabled=1'",
+      "3. dirvote_compute_params() collects all parameter values and groups by name",
+      "4. For the malicious parameter, i=3 (only the 3 compromised authorities voted for it)",
+      "5. Check at line 987: 3 > 9/2 (=4) is FALSE, but 3 >= MIN_VOTES_FOR_PARAM (=3) is TRUE",
+      "6. Due to OR logic, the parameter is accepted with the median of the 3 attacker-chosen values",
+      "7. The consensus now contains the attacker's chosen parameter value"
     ],
     "evidence": [
       {
-        "file": "src/lib/compress/compress_buf.c",
-        "lines": "30-83",
-        "code": "int buf_add_compress(buf_t *buf, tor_compress_state_t *state, const char *data, size_t data_len, const int done) {\n  ...\n  do {\n    ...\n    buf_add_chunk_with_capacity(buf, cap, 1);\n    ...\n    switch (tor_compress_process(state, ...)) {\n      case TOR_COMPRESS_BUFFER_FULL:\n        if (avail) { need_new_chunk = 1; }\n        ...\n    }\n    buf->datalen += old_avail - avail;\n    ...\n  } while (!over);\n}",
-        "note": "No check on buf->datalen against a maximum. New chunks are allocated as needed without bound."
+        "file": "src/feature/dirauth/dirvote.c",
+        "line": "919",
+        "content": "#define MIN_VOTES_FOR_PARAM 3",
+        "note": "Only 3 votes required, regardless of total number of authorities"
       },
       {
-        "file": "src/lib/compress/compress.c",
-        "lines": "60-61",
-        "code": "#define MAX_UNCOMPRESSION_FACTOR 25\n#define CHECK_FOR_COMPRESSION_BOMB_AFTER (5 * 1024 * 1024)",
-        "note": "Bomb detection only triggers after 5 MB of output. An attacker can stay just below the ratio limit while producing large output."
+        "file": "src/feature/dirauth/dirvote.c",
+        "line": "987-988",
+        "content": "if (i > total_authorities/2 ||\n    i >= MIN_VOTES_FOR_PARAM) {",
+        "note": "OR logic means MIN_VOTES_FOR_PARAM=3 is sufficient even when total_authorities=9"
       }
     ],
-    "remediation": "Add an absolute maximum output size check in buf_add_compress(). When buf->datalen exceeds a configured maximum (e.g., MaxConsensusSize or a hardcoded limit), return -1 to abort decompression regardless of the compression ratio."
+    "remediation": "Change the OR to AND: 'if (i > total_authorities/2 && i >= MIN_VOTES_FOR_PARAM)'. This ensures both a majority requirement AND a minimum vote count. Alternatively, increase MIN_VOTES_FOR_PARAM to be at least total_authorities/2 + 1. Note: this is a deliberate design choice documented in proposal 178, but the security implication of the OR logic may not have been fully considered given the current authority count."
   },
   {
     "severity": "MEDIUM",
-    "location": "src/app/config/statefile.c:439-498",
-    "title": "State file parsing accepts and preserves arbitrary unrecognized key-value pairs",
-    "description": "The or_state_load() function reads the state file and passes unrecognized keys to the ExtraLines field (via the config_format_t extra member). These extra lines are preserved across state file rewrites, and are only filtered against a small hardcoded list of obsolete keys (or_state_remove_obsolete_lines). This means that if an attacker gains write access to the state file (e.g., via a local privilege escalation, race condition on the data directory, or exploiting another vulnerability), they can inject arbitrary key-value pairs that persist indefinitely. While these extra lines are not directly interpreted as configuration, they are loaded into memory and written back on each save cycle, and future Tor versions might give them meaning. Additionally, the state file is read with config_get_lines() which does NOT process %include directives, but does process continuation lines.",
-    "impact": "Persistence mechanism for state injection. An attacker who can write to the state file once can inject data that persists across Tor restarts. The injected state could affect guard selection (via corrupted Guard entries), bandwidth history, or circuit build time statistics.",
+    "location": "src/core/or/circuitpadding.c:3016-3030",
+    "title": "Unbounded Padding Machine Instantiation via Repeated PADDING_NEGOTIATE START Commands",
+    "description": "In circpad_handle_padding_negotiate(), when a PADDING_NEGOTIATE cell with CIRCPAD_COMMAND_START is received (line 3016), the relay iterates over relay_padding_machines to find a matching machine type and calls circpad_setup_machine_on_circ() (line 3020). However, there is no check for whether a machine of the same type is already running on the circuit. The circpad_setup_machine_on_circ() function may create new runtime state for the machine each time it's called. While the number of machine slots per circuit is limited by CIRCPAD_MAX_MACHINES (typically 2), repeated START commands for different machine types (or even the same type if setup allows it) can cause repeated allocation and initialization of padding machine state. More critically, the machine_ctr mismatch check at lines 3021-3025 only logs a protocol warning but does NOT prevent the machine from being set up - execution continues to line 3027 (circpad_cell_event_nonpadding_received) and then to 'goto done' at line 3028. An attacker sending many PADDING_NEGOTIATE cells with different machine_type values could cause the relay to iterate over the relay_padding_machines list repeatedly, and for any matching machine, set it up on the circuit. Each setup triggers memory allocation for the runtime machine info and potentially starts padding timers.",
+    "impact": "An attacker can force a relay to repeatedly set up and tear down padding machines on circuits, causing CPU and memory overhead. While individual circuits have bounded machine slots, an attacker with many circuits can multiply this overhead. The padding timers started by each machine setup consume event loop resources. This constitutes a resource exhaustion vector, particularly on relays handling many attacker circuits.",
     "attack_path": [
-      "1. Attacker gains momentary write access to the Tor state file (e.g., data directory misconfiguration)",
-      "2. Attacker injects malicious Guard entries: 'Guard in <attacker_node_fingerprint> ...'",
-      "3. Tor loads the state file via or_state_load()",
-      "4. entry_guards_parse_state() processes the injected Guard entries",
-      "5. Tor preferentially routes through attacker-controlled guard nodes"
+      "1. Attacker builds multiple circuits through a target relay",
+      "2. On each circuit, attacker sends PADDING_NEGOTIATE cells with CIRCPAD_COMMAND_START",
+      "3. Relay processes each cell in circpad_handle_padding_negotiate()",
+      "4. For matching machine_type, circpad_setup_machine_on_circ() allocates runtime state and starts timers",
+      "5. Attacker sends STOP then START again, forcing deallocation and reallocation",
+      "6. Across many circuits, this creates significant memory churn and timer overhead"
     ],
     "evidence": [
       {
-        "file": "src/app/config/statefile.c",
-        "lines": "171-177",
-        "code": "static struct_member_t state_extra_var = {\n  .name = \"__extra\",\n  .type = CONFIG_TYPE_LINELIST,\n  .offset = offsetof(or_state_t, ExtraLines),\n};",
-        "note": "ExtraLines captures ALL unrecognized keys without validation or sanitization."
-      },
-      {
-        "file": "src/app/config/statefile.c",
-        "lines": "439-453",
-        "code": "new_state = or_state_new();\nif (contents) {\n  config_line_t *lines=NULL;\n  int assign_retval;\n  if (config_get_lines(contents, &lines, 0)<0)\n    goto done;\n  assign_retval = config_assign(get_state_mgr(), new_state, lines, 0, &errmsg);\n  ...\n}",
-        "note": "State file contents are parsed and assigned without integrity verification (no signature, no MAC)."
-      },
-      {
-        "file": "src/app/config/statefile.c",
-        "lines": "340-357",
-        "code": "static int or_state_set(or_state_t *new_state) {\n  ...\n  if (entry_guards_parse_state(global_state, 1, &err)<0) { ... }\n  if (bwhist_load_state(global_state, &err)<0) { ... }\n  if (circuit_build_times_parse_state(...) < 0) { ... }\n}",
-        "note": "Parsed state directly influences security-critical subsystems: guard selection, bandwidth history, and circuit build timing."
+        "file": "src/core/or/circuitpadding.c",
+        "line": "3016-3030",
+        "content": "} else if (negotiate->command == CIRCPAD_COMMAND_START) {\n    SMARTLIST_FOREACH_BEGIN(relay_padding_machines,\n                            const circpad_machine_spec_t *, m) {\n      if (m->machine_num == negotiate->machine_type) {\n        circpad_setup_machine_on_circ(circ, m);\n        if (negotiate->machine_ctr &&\n            circ->padding_machine_ctr != negotiate->machine_ctr) {\n            log_fn(LOG_PROTOCOL_WARN, LD_CIRC, ...);\n        }\n        circpad_cell_event_nonpadding_received(circ);\n        goto done;\n      }\n    } SMARTLIST_FOREACH_END(m);",
+        "note": "No check for existing machine of same type on circuit; no rate limiting of START commands"
       }
     ],
-    "remediation": "Add integrity protection to the state file (e.g., HMAC using a key derived from the relay's identity key). Validate Guard entries against known consensus data before trusting them. Consider adding a state file format version check that rejects files with unknown/suspicious entries."
+    "remediation": "Add rate limiting for PADDING_NEGOTIATE cells per circuit. Track the number of START/STOP cycles and reject further negotiate cells after a threshold. Also check whether a machine of the same type is already running before calling circpad_setup_machine_on_circ(), and reject duplicate START commands for the same machine type."
   }
 ]
